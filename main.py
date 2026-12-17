@@ -48,96 +48,125 @@ async def news(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg += f"{i}. {h}\n{samjhao(h)}\n\n"
     await update.message.reply_text(msg)
 
-# ---------- EMPLOYEE 2 : 1D BIAS ----------
+# ---------- EMPLOYEE 2 ----------
 async def bias(update: Update, context: ContextTypes.DEFAULT_TYPE):
     score = get_bias_score()
     if score < 0:
-        msg = "📉 EMPLOYEE 2 - BIAS (1D)\n\nBIAS: DOWN / SELL ⬇️"
+        msg = "📉 EMPLOYEE 2 - BIAS (1D): DOWN / SELL ⬇️"
     elif score > 0:
-        msg = "📈 EMPLOYEE 2 - BIAS (1D)\n\nBIAS: UP / BUY ⬆️"
+        msg = "📈 EMPLOYEE 2 - BIAS (1D): UP / BUY ⬆️"
     else:
-        msg = "➡️ EMPLOYEE 2 - BIAS (1D)\n\nBIAS: SIDEWAYS / RUK JAO"
+        msg = "➡️ EMPLOYEE 2 - BIAS (1D): SIDEWAYS / RUK JAO"
     await update.message.reply_text(msg)
 
-# ---------- EMPLOYEE 3 : LIQUIDITY ----------
+# ---------- EMPLOYEE 3 ----------
 async def liquidity(update: Update, context: ContextTypes.DEFAULT_TYPE):
     price = get_gold_price()
     up = math.ceil(price / 10) * 10
     down = math.floor(price / 10) * 10
-    msg = f"💧 EMPLOYEE 3 - LIQUIDITY\n\n💰 RATE: {price:.2f}\n\n🔴 UPAR: {up+10} (Bara Trap) / {up} (Chota)\n🟢 NEECHAY: {down} (Chota) / {down-10} (Bara Trap)"
+    msg = f"💧 EMPLOYEE 3 - LIQUIDITY\n\n💰 RATE: {price:.2f}\n\n🔴 UPAR: {up+10} (Bara) / {up} (Chota)\n🟢 NEECHAY: {down} (Chota) / {down-10} (Bara)"
     await update.message.reply_text(msg)
 
-# ---------- EMPLOYEE 4 : SMC ONLY ----------
+# ---------- EMPLOYEE 4 ----------
 async def ob(update: Update, context: ContextTypes.DEFAULT_TYPE):
     price = get_gold_price()
     bear_top = math.ceil(price / 10) * 10 + 10
     bear_bot = math.ceil(price / 10) * 10
     bull_top = math.floor(price / 10) * 10
     bull_bot = math.floor(price / 10) * 10 - 10
-    msg = f"🧱 EMPLOYEE 4 - SMC ONLY\n\n💰 RATE: {price:.2f}\n\n🔴 4H BEARISH OB: {bear_bot} - {bear_top}\n✅ Valid jab: Sweep + MSS + Displacement ho\n\n🟢 4H BULLISH OB: {bull_bot} - {bull_top}\n✅ Valid jab: Sweep + MSS + Displacement ho\n\n⚡ 1H FVG: Bullish = 1st High < 3rd Low | Bearish = 1st Low > 3rd High"
+    msg = f"🧱 EMPLOYEE 4 - SMC ONLY\n\n💰 RATE: {price:.2f}\n\n🔴 4H BEARISH OB: {bear_bot} - {bear_top}\n✅ Valid jab: Sweep + MSS + Displacement\n\n🟢 4H BULLISH OB: {bull_bot} - {bull_top}\n✅ Valid jab: Sweep + MSS + Displacement\n\n⚡ 1H FVG: Bullish = 1st High < 3rd Low | Bearish = 1st Low > 3rd High"
     await update.message.reply_text(msg)
 
-# ---------- EMPLOYEE 5 : ENTRY / SL / TP ----------
+# ---------- EMPLOYEE 5 ----------
 async def entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Employee 5 Entry nikal raha hai, 15M Confirmation + 5M Entry check kar raha hai...")
     price = get_gold_price()
     score = get_bias_score()
-    if price == 0:
-        await update.message.reply_text("Price nahi mila.")
-        return
+    bear_top = math.ceil(price / 10) * 10 + 10
+    bear_bot = math.ceil(price / 10) * 10
+    bull_top = math.floor(price / 10) * 10
+    bull_bot = math.floor(price / 10) * 10 - 10
+    msg = f"🎯 EMPLOYEE 5 - ENTRY PLAN\n\n💰 RATE: {price:.2f}\n\n"
+    if score < 0:
+        entry_p = bear_bot + 2
+        sl = bear_top + 3
+        tp1 = price - 10
+        tp2 = bull_bot - 5
+        msg += f"SETUP: SELL\nENTRY: {entry_p} | SL: {sl} | TP1: {tp1:.0f} | TP2: {tp2}"
+    elif score > 0:
+        entry_p = bull_top - 2
+        sl = bull_bot - 3
+        tp1 = price + 10
+        tp2 = bear_top + 5
+        msg += f"SETUP: BUY\nENTRY: {entry_p} | SL: {sl} | TP1: {tp1:.0f} | TP2: {tp2}"
+    else:
+        msg += "SETUP: NO TRADE - Bias clear nahi"
+    await update.message.reply_text(msg)
 
-    bear_ob_top = math.ceil(price / 10) * 10 + 10
-    bear_ob_bot = math.ceil(price / 10) * 10
-    bull_ob_top = math.floor(price / 10) * 10
-    bull_ob_bot = math.floor(price / 10) * 10 - 10
+# ---------- EMPLOYEE 6 : MANAGER / RISK ----------
+async def final(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Manager sab ki report check kar raha hai...")
+    price = get_gold_price()
+    score = get_bias_score()
+    bear_top = math.ceil(price / 10) * 10 + 10
+    bear_bot = math.ceil(price / 10) * 10
+    bull_top = math.floor(price / 10) * 10
+    bull_bot = math.floor(price / 10) * 10 - 10
 
-    msg = f"🎯 EMPLOYEE 5 - FINAL ENTRY PLAN\n\n"
-    msg += f"💰 ABHI KA RATE: {price:.2f}\n"
-    msg += f"⏰ TIMEFRAME: 15M Confirmation + 5M Entry\n"
+    # Account maan lo 1000 Dollar hai, Risk 1% = 10 Dollar
+    account = 1000
+    risk_dollar = 10
+
+    msg = f"👑 EMPLOYEE 6 - MANAGER FINAL DECISION\n\n"
+    msg += f"💰 RATE: {price:.2f}\n"
     msg += f"━━━━━━━━━━━━━━\n\n"
+    msg += f"📋 SAB KI REPORT:\n"
+    msg += f"1. Khabar: {'Bearish' if score < 0 else 'Bullish' if score > 0 else 'Neutral'}\n"
+    msg += f"2. Bias: {'DOWN' if score < 0 else 'UP' if score > 0 else 'SIDEWAYS'}\n"
+    msg += f"3. Liquidity: Upar {bear_top} / Nechay {bull_bot}\n"
+    msg += f"4. OB: Bearish {bear_bot}-{bear_top} / Bullish {bull_bot}-{bull_top}\n\n"
 
     if score < 0:
-        # SELL SETUP
-        entry_p = bear_ob_bot + 2
-        sl = bear_ob_top + 3
-        tp1 = price - 10
-        tp2 = bull_ob_bot - 5
-        risk = sl - entry_p
-        reward = entry_p - tp2
-        rr = round(reward / risk, 2) if risk > 0 else 0
-        msg += f"📉 SETUP: SELL (Bias DOWN hai)\n\n"
-        msg += f"🎯 ENTRY: {entry_p} (Bearish OB 4H se)\n"
-        msg += f"🛑 STOP LOSS: {sl} (OB ke upar)\n"
-        msg += f"✅ TP1: {tp1:.0f} (Pehla Profit)\n"
-        msg += f"✅ TP2: {tp2} (Liquidity tak)\n\n"
-        msg += f"⚠️ 15M CONFIRMATION ZAROORI HAI:\n"
-        msg += f"15M par MSS neechay ki taraf ho, tabhi 5M par Entry lo. Bina Confirmation ke mat ghuso.\n\n"
-        msg += f"📊 RISK : REWARD = 1 : {rr}\n"
-        msg += f"👉 Agar RR 1:2 se kam hai, to Trade mat lo."
+        entry_p = bear_bot + 2
+        sl = bear_top + 3
+        tp2 = bull_bot - 5
+        sl_dist = sl - entry_p
+        lot = round(risk_dollar / (sl_dist * 100), 3) if sl_dist > 0 else 0
+        rr = round((entry_p - tp2) / sl_dist, 2) if sl_dist > 0 else 0
+        if rr >= 1.5:
+            msg += f"✅ FINAL: TRADE LO - SELL\n\n"
+            msg += f"🎯 ENTRY: {entry_p}\n🛑 SL: {sl}\n✅ TP2: {tp2}\n\n"
+            msg += f"📊 RISK : REWARD = 1 : {rr}\n"
+            msg += f"💰 RISK: Sirf 1% = 10 Dollar (1000 wale account par)\n"
+            msg += f"📦 LOT SIZE: {lot} (Is se zyada mat lagana)\n\n"
+            msg += f"⚠️ RULE: Agar SL hit ho gaya to aaj 2nd Trade mat karna."
+        else:
+            msg += f"❌ FINAL: NO TRADE\nWajah: RR 1:{rr} hai, 1:1.5 se kam hai. Achi Trade nahi hai."
     elif score > 0:
-        entry_p = bull_ob_top - 2
-        sl = bull_ob_bot - 3
-        tp1 = price + 10
-        tp2 = bear_ob_top + 5
-        risk = entry_p - sl
-        reward = tp2 - entry_p
-        rr = round(reward / risk, 2) if risk > 0 else 0
-        msg += f"📈 SETUP: BUY (Bias UP hai)\n\n"
-        msg += f"🎯 ENTRY: {entry_p} (Bullish OB 4H se)\n"
-        msg += f"🛑 STOP LOSS: {sl} (OB ke neechay)\n"
-        msg += f"✅ TP1: {tp1:.0f} (Pehla Profit)\n"
-        msg += f"✅ TP2: {tp2} (Liquidity tak)\n\n"
-        msg += f"⚠️ 15M CONFIRMATION ZAROORI HAI:\n"
-        msg += f"15M par MSS upar ki taraf ho, tabhi 5M par Entry lo.\n\n"
-        msg += f"📊 RISK : REWARD = 1 : {rr}\n"
-        msg += f"👉 Agar RR 1:2 se kam hai, to Trade mat lo."
+        entry_p = bull_top - 2
+        sl = bull_bot - 3
+        tp2 = bear_top + 5
+        sl_dist = entry_p - sl
+        lot = round(risk_dollar / (sl_dist * 100), 3) if sl_dist > 0 else 0
+        rr = round((tp2 - entry_p) / sl_dist, 2) if sl_dist > 0 else 0
+        if rr >= 1.5:
+            msg += f"✅ FINAL: TRADE LO - BUY\n\n"
+            msg += f"🎯 ENTRY: {entry_p}\n🛑 SL: {sl}\n✅ TP2: {tp2}\n\n"
+            msg += f"📊 RISK : REWARD = 1 : {rr}\n"
+            msg += f"💰 RISK: Sirf 1% = 10 Dollar\n"
+            msg += f"📦 LOT SIZE: {lot}\n\n"
+            msg += f"⚠️ RULE: Agar SL hit ho gaya to aaj 2nd Trade mat karna."
+        else:
+            msg += f"❌ FINAL: NO TRADE\nWajah: RR 1:{rr} hai, kam hai."
     else:
-        msg += f"➡️ SETUP: NO TRADE\n\nBias clear nahi hai. Aaj ruk jao. Zabardasti Entry mat lo."
-    msg += f"\n━━━━━━━━━━━━━━\n🧠 NOTE: Ye Entry sirf tab Valid hai jab Employee 4 wala OB Valid ho."
+        msg += f"❌ FINAL: NO TRADE - RUK JAO\n\n"
+        msg += f"Wajah: Bias Neutral hai, koi clear Setup nahi.\n"
+        msg += f"Boss, aaj paisa bachana hi profit hai. Kal phir dekhenge."
+
+    msg += f"\n━━━━━━━━━━━━━━\n👑 Manager ka hukum akhri hai."
     await update.message.reply_text(msg)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Team Hazir:\n/news = Employee 1 - Khabar\n/bias = Employee 2 - Bias\n/liquidity = Employee 3 - Liquidity\n/ob = Employee 4 - SMC\n/entry = Employee 5 - Entry / SL / TP")
+    await update.message.reply_text("POORI TEAM HAZIR HAI:\n/news = 1 - Khabar\n/bias = 2 - Bias\n/liquidity = 3 - Liquidity\n/ob = 4 - SMC\n/entry = 5 - Entry\n/final = 6 - Manager Final")
 
 if __name__ == "__main__":
     token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -148,4 +177,5 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("liquidity", liquidity))
     app.add_handler(CommandHandler("ob", ob))
     app.add_handler(CommandHandler("entry", entry))
+    app.add_handler(CommandHandler("final", final))
     app.run_polling()
