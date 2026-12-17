@@ -1,48 +1,51 @@
-import os
+import os, json, urllib.request, xml.etree.ElementTree as ET
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
+def get_gold_price():
+    try:
+        url = "https://data-asg.goldprice.org/dbXRates/USD"
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.loads(r.read().decode())
+            item = data['items'][0]
+            return item['curr'], item['xauPrice'], item['chg']
+    except Exception as e:
+        return "USD", 0, 0
+
+def get_gold_news():
+    try:
+        url = "https://news.google.com/rss/search?q=gold%20price%20dollar%20Federal%20Reserve&hl=en-US&gl=US&ceid=US:en"
+        with urllib.request.urlopen(url, timeout=10) as r:
+            root = ET.fromstring(r.read())
+            titles = []
+            for item in root.findall(".//item")[:5]:
+                t = item.find("title").text
+                titles.append(t)
+            return titles
+    except:
+        return []
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Assalam-o-Alaikum Boss! Main Manager hoon. Mere neechay 4 Employees hain.\n\n/news likho - Employee 1 ki report aayegi")
+    await update.message.reply_text("Boss! Manager Online hai. /news likho - Employee 1 Live Report dega.")
 
 async def news(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    report = """📢 EMPLOYEE 1 - NEWS REPORT (Gold / Dollar)
-
-1. Duniya Mein Kya Ho Raha Hai:
-- America mein jobs data strong aaya hai
-- Dollar mazboot ho raha hai
-
-2. Gold Par Asar:
-- Khabar NEGATIVE hai Gold ke liye
-- Agar Dollar strong rehta hai to Gold neechay aa sakta hai
-
-3. Chances:
-- Positive Khabar: 30%
-- Negative Khabar: 70%
-
-4. Employee 1 Ka Mashwara:
-- Aaj Gold par pressure hai, Buy mein jaldi mat karo.
-
----
-MANAGER KA MASHWARA:
-Employee 1 ki report ke hisaab se aaj Sell ka bias zyada hai. Kya hum is par amal karein? Boss, Haan / Na batao."""
-    await update.message.reply_text(report)
-
-async def bias(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("EMPLOYEE 2 - DAILY BIAS: Aaj ka bias DOWN hai. (Abhi test mode)")
-
-async def entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("EMPLOYEE 3 - ENTRY ZONE: 1H / 4H dekh kar zone bataega. (Abhi test mode)")
-
-async def perfect(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("EMPLOYEE 4 - PERFECT ENTRY: Order Block / FVG dekh kar Exact Entry, SL, TP bataega. (Abhi test mode)")
+    await update.message.reply_text("Employee 1 internet se Live khabar la raha hai, 5 second ruko...")
+    curr, price, chg = get_gold_price()
+    headlines = get_gold_news()
+    msg = f"📢 EMPLOYEE 1 - LIVE NEWS REPORT\n\n"
+    msg += f"💰 LIVE GOLD: {price} {curr}\nChange: {chg}\n\n"
+    msg += "📰 TAZA KHABRAIN (Internet se):\n"
+    if headlines:
+        for i, h in enumerate(headlines, 1):
+            msg += f"{i}. {h}\n\n"
+    else:
+        msg += "Khabar nahi mili, dobara try karo.\n\n"
+    msg += "---\nMANAGER KA MASHWARA:\nAgar Gold upar hai aur khabrain Positive hain to Buy ka bias hai, warna Sell ka. Boss, aap Haan / Na batao."
+    await update.message.reply_text(msg)
 
 if __name__ == "__main__":
     token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("news", news))
-    app.add_handler(CommandHandler("bias", bias))
-    app.add_handler(CommandHandler("entry", entry))
-    app.add_handler(CommandHandler("perfect", perfect))
     app.run_polling()
