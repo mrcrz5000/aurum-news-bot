@@ -4,43 +4,48 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
 def get_gold_price():
     try:
-        url = "https://data-asg.goldprice.org/dbXRates/USD"
-        with urllib.request.urlopen(url, timeout=10) as r:
+        url = "https://api.gold-api.com/price/XAU"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read().decode())
-            item = data['items'][0]
-            return item['curr'], item['xauPrice'], item['chg']
-    except Exception as e:
-        return "USD", 0, 0
+            return data.get("price", 0)
+    except:
+        return 0
 
-def get_gold_news():
+def samjhao(headline):
+    h = headline.lower()
+    if any(w in h for w in ["dips", "falls", "slide", "slips", "low", "drop", "down"]):
+        return "👉 Matlab: Sona NEECHAY gaya, Khabar BURI hai Sone ke liye"
+    if any(w in h for w in ["rises", "higher", "gains", "up", "surge", "record"]):
+        return "👉 Matlab: Sona UPAR gaya, Khabar ACHI hai Sone ke liye"
+    return "👉 Matlab: Dollar mazboot hai, Sone par pressure hai"
+
+def get_news():
     try:
-        url = "https://news.google.com/rss/search?q=gold%20price%20dollar%20Federal%20Reserve&hl=en-US&gl=US&ceid=US:en"
-        with urllib.request.urlopen(url, timeout=10) as r:
+        url = "https://news.google.com/rss/search?q=gold%20price%20dollar&hl=en-US&gl=US&ceid=US:en"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
             root = ET.fromstring(r.read())
-            titles = []
-            for item in root.findall(".//item")[:5]:
-                t = item.find("title").text
-                titles.append(t)
-            return titles
+            out = []
+            for item in root.findall(".//item")[:4]:
+                out.append(item.find("title").text)
+            return out
     except:
         return []
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Boss! Manager Online hai. /news likho - Employee 1 Live Report dega.")
+    await update.message.reply_text("Boss! /news likho, Employee 1 Urdu mein samjha kar batayega.")
 
 async def news(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Employee 1 internet se Live khabar la raha hai, 5 second ruko...")
-    curr, price, chg = get_gold_price()
-    headlines = get_gold_news()
-    msg = f"📢 EMPLOYEE 1 - LIVE NEWS REPORT\n\n"
-    msg += f"💰 LIVE GOLD: {price} {curr}\nChange: {chg}\n\n"
-    msg += "📰 TAZA KHABRAIN (Internet se):\n"
-    if headlines:
-        for i, h in enumerate(headlines, 1):
-            msg += f"{i}. {h}\n\n"
-    else:
-        msg += "Khabar nahi mili, dobara try karo.\n\n"
-    msg += "---\nMANAGER KA MASHWARA:\nAgar Gold upar hai aur khabrain Positive hain to Buy ka bias hai, warna Sell ka. Boss, aap Haan / Na batao."
+    await update.message.reply_text("Employee 1 Live khabar la raha hai, 5 second ruko...")
+    price = get_gold_price()
+    headlines = get_news()
+    msg = "📢 EMPLOYEE 1 - LIVE REPORT (Urdu Mein)\n\n"
+    msg += f"💰 SONAY KA LIVE RATE: {price} Dollar (1 Ounce)\n\n"
+    msg += "📰 TAZA KHABRAIN:\n\n"
+    for i, h in enumerate(headlines, 1):
+        msg += f"{i}. {h}\n{samjhao(h)}\n\n"
+    msg += "---\nMANAGER KA MASHWARA:\nAaj khabrain mili-juli hain. Boss, thora ruk kar Employee 2 ka bias dekhtay hain."
     await update.message.reply_text(msg)
 
 if __name__ == "__main__":
