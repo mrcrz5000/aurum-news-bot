@@ -977,7 +977,7 @@ def build_chart(bars=120):
             continue
 
         color = CHART_GREEN if z["type"] == "BULLISH" else CHART_RED
-        side = "Tezi" if z["type"] == "BULLISH" else "Mandi"
+        side = "Bullish" if z["type"] == "BULLISH" else "Bearish"
 
         x0 = int(df.index.searchsorted(z["time"]))
         x0 = max(0, min(x0, n - 1))
@@ -1030,7 +1030,7 @@ def build_chart(bars=120):
     ax.text(
         0.5,
         price,
-        f" Qeemat {price:.2f} ",
+        f" Price {price:.2f} ",
         color="#2563eb",
         fontsize=9,
         fontweight="bold",
@@ -1048,27 +1048,29 @@ def build_chart(bars=120):
     ax.set_xticks(ticks)
     ax.set_xticklabels([_axis_time(df.index[i]) for i in ticks], fontsize=8)
 
-    ax.set_title("Gold (XAUUSD) - 1 ghante ka chart (H1)", fontsize=13, fontweight="bold")
-    ax.set_xlabel("Waqt (Pakistan ka)")
-    ax.set_ylabel("Qeemat (dollar)")
+    ax.set_title("Gold (XAUUSD) - H1 Chart", fontsize=13, fontweight="bold")
+    ax.set_xlabel("Time (Pakistan)")
+    ax.set_ylabel("Price (USD)")
     ax.grid(True, alpha=0.25)
 
     ax.legend(
         handles=[
             Patch(facecolor=CHART_GREEN, edgecolor=CHART_GREEN, alpha=0.4,
-                  label="Tezi zone (hara dabba)"),
+                  label="Bullish zone (hara box)"),
             Patch(facecolor=CHART_RED, edgecolor=CHART_RED, alpha=0.4,
-                  label="Mandi zone (lal dabba)"),
+                  label="Bearish zone (lal box)"),
         ],
         loc="upper left",
         fontsize=9,
         framealpha=0.9,
     )
 
+    fig.subplots_adjust(bottom=0.2)  # neeche likhai ke liye jagah
+
     fig.text(
         0.5,
-        0.005,
-        "Seedhi lakeer = OB | Toti hui lakeer = FVG | Sirf taleemi tajzia, trading mashwara nahi",
+        0.01,
+        "Solid line wala box OB hai\nDashed line wala box FVG hai\nSirf taleemi tajzia hai, trading mashwara nahi",
         ha="center",
         fontsize=8,
         color="gray",
@@ -1078,22 +1080,27 @@ def build_chart(bars=120):
     fig.savefig(buf, format="png", bbox_inches="tight")
 
     caption = (
-        "📈 Gold (XAUUSD) - 1 ghante ka chart\n"
-        f"Qeemat: {price:.2f}\n\n"
-        "🟩 Hara dabba = Tezi zone\n"
-        "🟥 Lal dabba = Mandi zone\n"
-        "Seedhi lakeer = OB, Toti hui lakeer = FVG\n"
-        "Waqt Pakistan ka hai."
+        "📈 Gold (XAUUSD) - H1 Chart\n"
+        f"Price: {price:.2f}\n\n"
+        "🟩 Green box = Bullish zone\n"
+        "Bullish ka matlab qeemat upar jaye gi\n\n"
+        "🟥 Red box = Bearish zone\n"
+        "Bearish ka matlab qeemat neeche aaye gi\n\n"
+        "Solid line wala box OB hai\n"
+        "Dashed line wala box FVG hai\n\n"
+        "Time Pakistan ka hai"
     )
 
     if drawn == 0:
-        caption += "\n\nAbhi qeemat ke qareeb koi zone nahi mila."
+        caption += "\n\nAbhi price ke qareeb koi zone nahi mila"
     if hidden:
-        caption += f"\n{hidden} zone chart ki range se bahar hain."
+        caption += f"\n{hidden} zone chart ki range se bahar hain"
     if ctx["source"] == "GC=F" and not ctx["adjusted"]:
-        caption += "\n⚠️ Qeemat futures ki hai (spot nahi), is liye lakeeron mein farq ho sakta hai."
+        caption += "\n\n⚠️ Price futures ki hai, spot nahi"
+        caption += "\nLevels mein farq ho sakta hai"
 
-    caption += "\n\n⚠️ Sirf taleemi tajzia hai, trading mashwara nahi."
+    caption += "\n\n⚠️ Sirf taleemi tajzia hai"
+    caption += "\nTrading mashwara nahi"
 
     return buf.getvalue(), caption
 
@@ -1113,13 +1120,15 @@ async def chart_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         log.exception("Chart error")
         await msg.reply_text(
-            "⚠️ Chart banane mein masla aaya. Thori dair baad dobara koshish karein."
+            "⚠️ Chart banane mein masla aaya\n"
+            "Thori dair baad dobara koshish karein"
         )
         return
 
     if result is None:
         await msg.reply_text(
-            "Market ka data abhi mojood nahi. Aik minute baad dobara koshish karein."
+            "Market ka data abhi mojood nahi\n"
+            "Aik minute baad dobara koshish karein"
         )
         return
 
