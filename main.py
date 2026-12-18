@@ -1,181 +1,853 @@
-import os, json, math, urllib.request, xml.etree.ElementTree as ET
+"""
+GOLD ANALYSIS BOT V3.0
+Educational market analysis only - NOT financial advice.
+
+Requirements: see requirements.txt
+Environment variable: BOT_TOKEN (or TELEGRAM_BOT_TOKEN)
+"""
+
+import asyncio
+import logging
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from html import unescape
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
 from telegram import Update
+from telegram.constants import ChatAction
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
-# ---------- PRICE + NEWS ----------
-def get_gold_price():
+# ==========================================
+# SETTINGS
+# ==========================================
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("goldbot")
+
+# First symbol = spot gold. Second = gold futures (fallback).
+SYMBOLS = ["XAUUSD=X", "GC=F"]
+
+NEWS_QUERIES = [
+    "gold price when:2d",
+    "Federal Reserve dollar Treasury yields when:2d",
+]
+
+CACHE_TTL = {"1h": 300, "1d": 900}  # seconds
+NEWS_TTL = 600
+TG_LIMIT = 4000  # Telegram max is 4096 characters per message
+LOCAL_TZ = "Asia/Karachi"
+
+_cache = {}
+_cache_lock = threading.Lock()
+_news_cache = {"t": 0, "items": []}
+
+
+# ==========================================
+# MARKET DATA (cached, with fallback symbol)
+# ==========================================
+
+def _download(symbol, interval, period):
+    df = yf.download(
+        symbol,
+        period=period,
+        interval=interval,
+        auto_adjust=True,
+        progress=False,
+    )
+
+    if df is None or df.empty:
+        return None
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    need = ["Open", "High", "Low", "Close"]
+    if any(c not in df.columns for c in need):
+        return None
+
+    df = df[need].dropna()
+    return df if len(df) else None
+
+
+def get_data(interval="1h", period="30d"):
+    key = (interval, period)
+    now = time.time()
+
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and now - hit["t"] < CACHE_TTL.get(interval, 300):
+            return hit["df"]
+
+    for symbol in SYMBOLS:
+        try:
+            df = _download(symbol, interval, period)
+        except Exception as e:
+            log.warning("Download failed (%s): %s", symbol, e)
+            continue
+
+        if df is not None:
+            with _cache_lock:
+                _cache[key] = {"df": df, "t": now, "symbol": symbol}
+            return df
+
+    # Everything failed: use old data if we have any
+    with _cache_lock:
+        stale = _cache.get(key)
+
+    if stale:
+        log.warning("Using stale cache for %s", key)
+        return stale["df"]
+
+    return None
+
+
+def last_source():
+    with _cache_lock:
+        hit = _cache.get(("1h", "30d"))
+    return hit["symbol"] if hit else "unknown"
+
+
+def fmt_time(ts):
     try:
-        url = "https://api.gold-api.com/price/XAU"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return float(json.loads(r.read().decode()).get("price", 0))
-    except:
-        return 0
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(LOCAL_TZ).strftime("%d %b %H:%M")
+    except Exception:
+        return str(ts)
+
+
+def stale_note(df):
+    try:
+        last = df.index[-1]
+        if last.tzinfo is None:
+            last = last.tz_localize("UTC")
+        age_h = (pd.Timestamp.now(tz="UTC") - last).total_seconds() / 3600
+        if age_h > 3:
+            return (
+                f"⚠️ Last candle is about {age_h:.0f}h old. "
+                "Market may be closed (weekend/holiday) or data delayed."
+            )
+    except Exception:
+        pass
+    return ""
+
+
+# ==========================================
+# INDICATORS
+# ==========================================
+
+def atr(df, n=14):
+    prev_close = df["Close"].shift(1)
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - prev_close).abs(),
+            (df["Low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return tr.rolling(n).mean()
+
+
+def to_h4(h1):
+    return (
+        h1.resample("4h")
+        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+        .dropna()
+    )
+
+
+def find_swings(df, window=3):
+    """Swing highs / lows in time order."""
+    size = 2 * window + 1
+    roll_max = df["High"].rolling(size, center=True).max()
+    roll_min = df["Low"].rolling(size, center=True).min()
+
+    highs = df["High"][df["High"] >= roll_max]
+    lows = df["Low"][df["Low"] <= roll_min]
+
+    return [float(x) for x in highs], [float(x) for x in lows]
+
+
+def cluster_levels(levels, tol):
+    """Merge nearby levels. More touches = stronger liquidity pool."""
+    out = []
+    for lv in sorted(levels):
+        if out and abs(lv - out[-1]["price"]) <= tol:
+            c = out[-1]
+            c["n"] += 1
+            c["sum"] += lv
+            c["price"] = c["sum"] / c["n"]
+        else:
+            out.append({"price": lv, "n": 1, "sum": lv})
+    return out
+
+
+# ==========================================
+# EMPLOYEE 1: NEWS
+# ==========================================
+
+_UP = (
+    r"(?:rise|rises|rising|gain|gains|gained|jump|jumps|surge|surges|climb|"
+    r"climbs|rally|rallies|higher|advance|advances|rebound|rebounds|record)"
+)
+_DOWN = (
+    r"(?:fall|falls|falling|drop|drops|slip|slips|slide|slides|decline|"
+    r"declines|tumble|tumbles|lower|retreat|retreats|dip|dips|sink|sinks|"
+    r"slump|slumps)"
+)
+_GOLD = r"\b(?:gold|bullion|xau)\b"
+_USD = r"\b(?:dollar|usd|greenback|dxy)\b"
+_YLD = r"\byields?\b"
+
+
+def _has(subject, verbs, text):
+    return bool(re.search(subject + r"[^.;:,]{0,40}?\b" + verbs + r"\b", text))
+
+
+def score_headline(title):
+    h = title.lower()
+    s = 0
+
+    # Gold itself
+    s += _has(_GOLD, _UP, h)
+    s -= _has(_GOLD, _DOWN, h)
+    # Dollar and yields move opposite to gold
+    s += _has(_USD, _DOWN, h)
+    s -= _has(_USD, _UP, h)
+    s += _has(_YLD, _DOWN, h)
+    s -= _has(_YLD, _UP, h)
+
+    # Policy phrases
+    if re.search(r"rate cuts?|dovish|safe[- ]haven", h):
+        s += 1
+    if re.search(r"rate hikes?|hawkish", h):
+        s -= 1
+
+    return (s > 0) - (s < 0)  # -1, 0, +1
+
+
+def _fetch_feed(query):
+    url = (
+        "https://news.google.com/rss/search?q="
+        + urllib.parse.quote_plus(query)
+        + "&hl=en-US&gl=US&ceid=US:en"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+
+    with urllib.request.urlopen(req, timeout=10) as r:
+        root = ET.fromstring(r.read())
+
+    titles = []
+    for item in root.findall(".//item")[:6]:
+        t = unescape(item.findtext("title") or "").strip()
+        if t:
+            titles.append(t)
+    return titles
+
 
 def get_news():
-    try:
-        url = "https://news.google.com/rss/search?q=gold%20price%20dollar&hl=en-US&gl=US&ceid=US:en"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            root = ET.fromstring(r.read())
-            return [item.find("title").text for item in root.findall(".//item")[:4]]
-    except:
+    now = time.time()
+    if now - _news_cache["t"] < NEWS_TTL and _news_cache["items"]:
+        return _news_cache["items"]
+
+    items, seen = [], set()
+
+    for q in NEWS_QUERIES:
+        try:
+            for t in _fetch_feed(q):
+                key = t.lower()
+                if key not in seen:
+                    seen.add(key)
+                    items.append(t)
+        except Exception as e:
+            log.warning("News error (%s): %s", q, e)
+
+    if items:
+        _news_cache.update(t=now, items=items[:10])
+
+    return _news_cache["items"] if items else []
+
+
+def news_analysis():
+    headlines = get_news()
+    scored = [(h, score_headline(h)) for h in headlines]
+    net = sum(s for _, s in scored)
+
+    if net >= 2:
+        direction = "BULLISH"
+    elif net <= -2:
+        direction = "BEARISH"
+    elif net == 1:
+        direction = "SLIGHTLY BULLISH"
+    elif net == -1:
+        direction = "SLIGHTLY BEARISH"
+    else:
+        direction = "NEUTRAL / UNCLEAR"
+
+    return direction, scored
+
+
+# ==========================================
+# EMPLOYEE 2: MARKET BIAS
+# ==========================================
+
+def compute_bias():
+    daily = get_data("1d", "6mo")
+    h1 = get_data("1h", "30d")
+
+    if daily is None or h1 is None:
+        return "DATA UNAVAILABLE", []
+
+    h4 = to_h4(h1)
+
+    if len(daily) < 55 or len(h4) < 30:
+        return "INSUFFICIENT DATA", []
+
+    score = 0
+    reasons = []
+
+    d_close = float(daily["Close"].iloc[-1])
+    sma20 = float(daily["Close"].rolling(20).mean().iloc[-1])
+    sma50 = float(daily["Close"].rolling(50).mean().iloc[-1])
+
+    if d_close > sma20:
+        score += 1
+        reasons.append("Daily close above SMA20 (+1)")
+    else:
+        score -= 1
+        reasons.append("Daily close below SMA20 (-1)")
+
+    if sma20 > sma50:
+        score += 1
+        reasons.append("Daily SMA20 above SMA50 (+1)")
+    else:
+        score -= 1
+        reasons.append("Daily SMA20 below SMA50 (-1)")
+
+    ema21 = float(h4["Close"].ewm(span=21, adjust=False).mean().iloc[-1])
+    if float(h4["Close"].iloc[-1]) > ema21:
+        score += 1
+        reasons.append("4H close above EMA21 (+1)")
+    else:
+        score -= 1
+        reasons.append("4H close below EMA21 (-1)")
+
+    highs, lows = find_swings(h4, window=2)
+    if len(highs) >= 2 and len(lows) >= 2:
+        hh = highs[-1] > highs[-2]
+        hl = lows[-1] > lows[-2]
+        if hh and hl:
+            score += 1
+            reasons.append("4H structure: higher highs + higher lows (+1)")
+        elif (not hh) and (not hl):
+            score -= 1
+            reasons.append("4H structure: lower highs + lower lows (-1)")
+        else:
+            reasons.append("4H structure: mixed (0)")
+
+    if score >= 3:
+        label = "BULLISH"
+    elif score >= 1:
+        label = "MILD BULLISH"
+    elif score <= -3:
+        label = "BEARISH"
+    elif score <= -1:
+        label = "MILD BEARISH"
+    else:
+        label = "SIDEWAYS"
+
+    return label, reasons
+
+
+def bias_dir(label):
+    if "BULLISH" in label:
+        return 1
+    if "BEARISH" in label:
+        return -1
+    return 0
+
+
+# ==========================================
+# EMPLOYEE 3 / 4: LIQUIDITY, ORDER BLOCKS, FVG
+# ==========================================
+
+def find_order_blocks(df, price, per_side=2):
+    """
+    Candidate order blocks (unmitigated only):
+    - Bullish: last bearish candle before a strong bullish displacement candle.
+    - Bearish: last bullish candle before a strong bearish displacement candle.
+    A zone is dropped once price CLOSES through it.
+    """
+    if df is None or len(df) < 30:
         return []
 
-def get_bias_score():
-    score = 0
-    for h in get_news():
-        hl = h.lower()
-        if any(w in hl for w in ["dips", "falls", "slide", "slips", "low", "drop", "down", "pressure", "caps"]):
-            score -= 1
-        if any(w in hl for w in ["rises", "higher", "gains", "up", "surge", "record"]):
-            score += 1
-    return score
+    o = df["Open"].to_numpy()
+    h = df["High"].to_numpy()
+    l = df["Low"].to_numpy()
+    c = df["Close"].to_numpy()
+    a = atr(df).to_numpy()
+    n = len(df)
 
-def samjhao(h):
-    hl = h.lower()
-    if any(w in hl for w in ["dips", "falls", "slide", "slips", "low", "drop", "down"]):
-        return "👉 Sona NEECHAY, Khabar BURI"
-    if any(w in hl for w in ["rises", "higher", "gains", "up", "surge", "record"]):
-        return "👉 Sona UPAR, Khabar ACHI"
-    return "👉 Dollar mazboot, Sone par pressure"
+    found = []
 
-# ---------- EMPLOYEE 1 ----------
-async def news(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    price = get_gold_price()
-    msg = f"📢 EMPLOYEE 1 - LIVE REPORT\n\n💰 RATE: {price} Dollar\n\n📰 KHABRAIN:\n\n"
-    for i, h in enumerate(get_news(), 1):
-        msg += f"{i}. {h}\n{samjhao(h)}\n\n"
-    await update.message.reply_text(msg)
+    for i in range(14, n - 1):
+        if np.isnan(a[i]) or a[i] == 0:
+            continue
 
-# ---------- EMPLOYEE 2 ----------
-async def bias(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    score = get_bias_score()
-    if score < 0:
-        msg = "📉 EMPLOYEE 2 - BIAS (1D): DOWN / SELL ⬇️"
-    elif score > 0:
-        msg = "📈 EMPLOYEE 2 - BIAS (1D): UP / BUY ⬆️"
+        if abs(c[i] - o[i]) == 0:
+            continue
+
+        # Displacement candle must be strong relative to normal volatility
+        if abs(c[i + 1] - o[i + 1]) < 1.2 * a[i]:
+            continue
+
+        later_c = c[i + 2:]
+        later_l = l[i + 2:]
+        later_h = h[i + 2:]
+
+        if c[i] < o[i] and c[i + 1] > o[i + 1] and c[i + 1] > h[i]:
+            low, high = float(l[i]), float(o[i])
+            if later_c.size and (later_c < low).any():
+                continue
+            tested = bool(later_l.size and (later_l <= high).any())
+            found.append(
+                {"type": "BULLISH", "low": low, "high": high,
+                 "time": df.index[i], "tested": tested, "kind": "OB"}
+            )
+
+        elif c[i] > o[i] and c[i + 1] < o[i + 1] and c[i + 1] < l[i]:
+            low, high = float(o[i]), float(h[i])
+            if later_c.size and (later_c > high).any():
+                continue
+            tested = bool(later_h.size and (later_h >= low).any())
+            found.append(
+                {"type": "BEARISH", "low": low, "high": high,
+                 "time": df.index[i], "tested": tested, "kind": "OB"}
+            )
+
+    return _nearest(found, price, per_side)
+
+
+def find_fvg(df, price, per_side=2):
+    """Unfilled fair value gaps (3-candle imbalance), ignoring tiny gaps."""
+    if df is None or len(df) < 30:
+        return []
+
+    h = df["High"].to_numpy()
+    l = df["Low"].to_numpy()
+    a = atr(df).to_numpy()
+    n = len(df)
+
+    found = []
+
+    for i in range(2, n):
+        if np.isnan(a[i]) or a[i] == 0:
+            continue
+
+        min_gap = 0.2 * a[i]
+        later_l = l[i + 1:]
+        later_h = h[i + 1:]
+
+        # Bullish FVG
+        if l[i] - h[i - 2] >= min_gap:
+            low, high = float(h[i - 2]), float(l[i])
+            if later_l.size and (later_l <= low).any():
+                continue  # fully filled
+            partial = bool(later_l.size and (later_l < high).any())
+            found.append(
+                {"type": "BULLISH", "low": low, "high": high,
+                 "time": df.index[i - 1], "tested": partial, "kind": "FVG"}
+            )
+
+        # Bearish FVG
+        elif l[i - 2] - h[i] >= min_gap:
+            low, high = float(h[i]), float(l[i - 2])
+            if later_h.size and (later_h >= high).any():
+                continue  # fully filled
+            partial = bool(later_h.size and (later_h > low).any())
+            found.append(
+                {"type": "BEARISH", "low": low, "high": high,
+                 "time": df.index[i - 1], "tested": partial, "kind": "FVG"}
+            )
+
+    return _nearest(found, price, per_side)
+
+
+def _nearest(zones, price, per_side):
+    bulls = [z for z in zones if z["type"] == "BULLISH" and z["low"] < price]
+    bears = [z for z in zones if z["type"] == "BEARISH" and z["high"] > price]
+
+    def dist(z):
+        return abs(price - (z["low"] + z["high"]) / 2)
+
+    bulls.sort(key=dist)
+    bears.sort(key=dist)
+    return bulls[:per_side] + bears[:per_side]
+
+
+def gather():
+    """Compute everything once from cached data."""
+    h1 = get_data("1h", "30d")
+
+    if h1 is None or len(h1) < 60:
+        return None
+
+    price = float(h1["Close"].iloc[-1])
+
+    a = atr(h1).iloc[-1]
+    a = float(a) if pd.notna(a) else price * 0.003
+
+    highs, lows = find_swings(h1, window=3)
+    tol = price * 0.0005
+
+    upper = [c for c in cluster_levels(highs, tol) if c["price"] > price]
+    lower = [c for c in cluster_levels(lows, tol) if c["price"] < price]
+    upper.sort(key=lambda c: c["price"])
+    lower.sort(key=lambda c: -c["price"])
+
+    return {
+        "h1": h1,
+        "price": price,
+        "atr": a,
+        "upper": upper[:3],
+        "lower": lower[:3],
+        "obs": find_order_blocks(h1, price),
+        "fvgs": find_fvg(h1, price),
+    }
+
+
+# ---------- formatting helpers ----------
+
+def fmt_levels(levels):
+    if not levels:
+        return "  Not identified"
+    lines = []
+    for c in levels:
+        extra = f"  (equal levels x{c['n']})" if c["n"] > 1 else ""
+        lines.append(f"  • {c['price']:.2f}{extra}")
+    return "\n".join(lines)
+
+
+def fmt_zones(zones, empty):
+    if not zones:
+        return f"  {empty}"
+    lines = []
+    for z in zones:
+        flag = " [tested]" if z["tested"] else " [fresh]"
+        lines.append(
+            f"  • {z['type']} {z['kind']}: {z['low']:.2f} - {z['high']:.2f}"
+            f"  ({fmt_time(z['time'])}){flag}"
+        )
+    return "\n".join(lines)
+
+
+def liquidity_text(ctx):
+    return (
+        "BUY-SIDE (above price):\n" + fmt_levels(ctx["upper"])
+        + "\n\nSELL-SIDE (below price):\n" + fmt_levels(ctx["lower"])
+    )
+
+
+# ==========================================
+# EMPLOYEE 5: SCENARIO PLAN
+# ==========================================
+
+def build_plan(ctx, bias):
+    price, a = ctx["price"], ctx["atr"]
+    side = bias_dir(bias)
+
+    if side == 0:
+        return "No clear bias. WAIT - no scenario is built in unclear conditions."
+
+    zones = ctx["obs"] + ctx["fvgs"]
+
+    if side > 0:
+        cands = [z for z in zones if z["type"] == "BULLISH"]
+        if not cands:
+            return "Bullish bias, but no valid bullish zone nearby. WAIT for a pullback."
+        z = min(cands, key=lambda z: abs(price - (z["low"] + z["high"]) / 2))
+        entry = (z["low"] + z["high"]) / 2
+        stop = z["low"] - 0.5 * a
+        risk = entry - stop
+        targets = [c["price"] for c in ctx["upper"] if c["price"] > entry][:2]
+        name, direction = "BUY", 1
     else:
-        msg = "➡️ EMPLOYEE 2 - BIAS (1D): SIDEWAYS / RUK JAO"
-    await update.message.reply_text(msg)
+        cands = [z for z in zones if z["type"] == "BEARISH"]
+        if not cands:
+            return "Bearish bias, but no valid bearish zone nearby. WAIT for a pullback."
+        z = min(cands, key=lambda z: abs(price - (z["low"] + z["high"]) / 2))
+        entry = (z["low"] + z["high"]) / 2
+        stop = z["high"] + 0.5 * a
+        risk = stop - entry
+        targets = [c["price"] for c in ctx["lower"] if c["price"] < entry][:2]
+        name, direction = "SELL", -1
 
-# ---------- EMPLOYEE 3 ----------
-async def liquidity(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    price = get_gold_price()
-    up = math.ceil(price / 10) * 10
-    down = math.floor(price / 10) * 10
-    msg = f"💧 EMPLOYEE 3 - LIQUIDITY\n\n💰 RATE: {price:.2f}\n\n🔴 UPAR: {up+10} (Bara) / {up} (Chota)\n🟢 NEECHAY: {down} (Chota) / {down-10} (Bara)"
-    await update.message.reply_text(msg)
+    if risk <= 0:
+        return "Zone is too thin to build a sensible scenario. WAIT."
 
-# ---------- EMPLOYEE 4 ----------
-async def ob(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    price = get_gold_price()
-    bear_top = math.ceil(price / 10) * 10 + 10
-    bear_bot = math.ceil(price / 10) * 10
-    bull_top = math.floor(price / 10) * 10
-    bull_bot = math.floor(price / 10) * 10 - 10
-    msg = f"🧱 EMPLOYEE 4 - SMC ONLY\n\n💰 RATE: {price:.2f}\n\n🔴 4H BEARISH OB: {bear_bot} - {bear_top}\n✅ Valid jab: Sweep + MSS + Displacement\n\n🟢 4H BULLISH OB: {bull_bot} - {bull_top}\n✅ Valid jab: Sweep + MSS + Displacement\n\n⚡ 1H FVG: Bullish = 1st High < 3rd Low | Bearish = 1st Low > 3rd High"
-    await update.message.reply_text(msg)
+    lines = [
+        f"{name} scenario (conditional - NOT a signal):",
+        f"  Watch zone : {z['low']:.2f} - {z['high']:.2f} ({z['kind']})",
+        f"  Ref. entry : {entry:.2f} (zone midpoint)",
+        f"  Ref. stop  : {stop:.2f} (zone edge + 0.5 ATR)",
+        f"  Risk       : {risk:.2f} points per 1 oz",
+    ]
 
-# ---------- EMPLOYEE 5 ----------
-async def entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    price = get_gold_price()
-    score = get_bias_score()
-    bear_top = math.ceil(price / 10) * 10 + 10
-    bear_bot = math.ceil(price / 10) * 10
-    bull_top = math.floor(price / 10) * 10
-    bull_bot = math.floor(price / 10) * 10 - 10
-    msg = f"🎯 EMPLOYEE 5 - ENTRY PLAN\n\n💰 RATE: {price:.2f}\n\n"
-    if score < 0:
-        entry_p = bear_bot + 2
-        sl = bear_top + 3
-        tp1 = price - 10
-        tp2 = bull_bot - 5
-        msg += f"SETUP: SELL\nENTRY: {entry_p} | SL: {sl} | TP1: {tp1:.0f} | TP2: {tp2}"
-    elif score > 0:
-        entry_p = bull_top - 2
-        sl = bull_bot - 3
-        tp1 = price + 10
-        tp2 = bear_top + 5
-        msg += f"SETUP: BUY\nENTRY: {entry_p} | SL: {sl} | TP1: {tp1:.0f} | TP2: {tp2}"
+    if targets:
+        for i, t in enumerate(targets, 1):
+            rr = (t - entry) * direction / risk
+            lines.append(f"  Target {i}   : {t:.2f}  (R:R ~ 1:{rr:.1f})")
     else:
-        msg += "SETUP: NO TRADE - Bias clear nahi"
-    await update.message.reply_text(msg)
+        t = entry + direction * 2 * risk
+        lines.append(f"  Target     : no liquidity level found, 2R ref = {t:.2f}")
 
-# ---------- EMPLOYEE 6 : MANAGER / RISK ----------
-async def final(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Manager sab ki report check kar raha hai...")
-    price = get_gold_price()
-    score = get_bias_score()
-    bear_top = math.ceil(price / 10) * 10 + 10
-    bear_bot = math.ceil(price / 10) * 10
-    bull_top = math.floor(price / 10) * 10
-    bull_bot = math.floor(price / 10) * 10 - 10
+    lines += [
+        "",
+        "How to use it:",
+        "  1) Do nothing until price actually reaches the zone.",
+        "  2) Look for confirmation on a lower timeframe (5m-15m rejection or structure shift).",
+        f"  3) Scenario is invalid if H1 closes beyond {stop:.2f}.",
+        "  4) Never risk more than you can afford to lose.",
+    ]
+    return "\n".join(lines)
 
-    # Account maan lo 1000 Dollar hai, Risk 1% = 10 Dollar
-    account = 1000
-    risk_dollar = 10
 
-    msg = f"👑 EMPLOYEE 6 - MANAGER FINAL DECISION\n\n"
-    msg += f"💰 RATE: {price:.2f}\n"
-    msg += f"━━━━━━━━━━━━━━\n\n"
-    msg += f"📋 SAB KI REPORT:\n"
-    msg += f"1. Khabar: {'Bearish' if score < 0 else 'Bullish' if score > 0 else 'Neutral'}\n"
-    msg += f"2. Bias: {'DOWN' if score < 0 else 'UP' if score > 0 else 'SIDEWAYS'}\n"
-    msg += f"3. Liquidity: Upar {bear_top} / Nechay {bull_bot}\n"
-    msg += f"4. OB: Bearish {bear_bot}-{bear_top} / Bullish {bull_bot}-{bull_top}\n\n"
+# ==========================================
+# REPORTS (one per command)
+# ==========================================
 
-    if score < 0:
-        entry_p = bear_bot + 2
-        sl = bear_top + 3
-        tp2 = bull_bot - 5
-        sl_dist = sl - entry_p
-        lot = round(risk_dollar / (sl_dist * 100), 3) if sl_dist > 0 else 0
-        rr = round((entry_p - tp2) / sl_dist, 2) if sl_dist > 0 else 0
-        if rr >= 1.5:
-            msg += f"✅ FINAL: TRADE LO - SELL\n\n"
-            msg += f"🎯 ENTRY: {entry_p}\n🛑 SL: {sl}\n✅ TP2: {tp2}\n\n"
-            msg += f"📊 RISK : REWARD = 1 : {rr}\n"
-            msg += f"💰 RISK: Sirf 1% = 10 Dollar (1000 wale account par)\n"
-            msg += f"📦 LOT SIZE: {lot} (Is se zyada mat lagana)\n\n"
-            msg += f"⚠️ RULE: Agar SL hit ho gaya to aaj 2nd Trade mat karna."
-        else:
-            msg += f"❌ FINAL: NO TRADE\nWajah: RR 1:{rr} hai, 1:1.5 se kam hai. Achi Trade nahi hai."
-    elif score > 0:
-        entry_p = bull_top - 2
-        sl = bull_bot - 3
-        tp2 = bear_top + 5
-        sl_dist = entry_p - sl
-        lot = round(risk_dollar / (sl_dist * 100), 3) if sl_dist > 0 else 0
-        rr = round((tp2 - entry_p) / sl_dist, 2) if sl_dist > 0 else 0
-        if rr >= 1.5:
-            msg += f"✅ FINAL: TRADE LO - BUY\n\n"
-            msg += f"🎯 ENTRY: {entry_p}\n🛑 SL: {sl}\n✅ TP2: {tp2}\n\n"
-            msg += f"📊 RISK : REWARD = 1 : {rr}\n"
-            msg += f"💰 RISK: Sirf 1% = 10 Dollar\n"
-            msg += f"📦 LOT SIZE: {lot}\n\n"
-            msg += f"⚠️ RULE: Agar SL hit ho gaya to aaj 2nd Trade mat karna."
-        else:
-            msg += f"❌ FINAL: NO TRADE\nWajah: RR 1:{rr} hai, kam hai."
+NO_DATA = "Market data unavailable right now. Please try again in a minute."
+
+DISCLAIMER = (
+    "⚠️ Educational analysis only, not financial advice.\n"
+    "⚠️ Zones are candidates, not confirmed institutional orders.\n"
+    "⚠️ News sentiment is keyword-based, not verified fundamental analysis.\n"
+    "⚠️ Validate everything on the chart. Data may be delayed."
+)
+
+
+def report_news():
+    direction, scored = news_analysis()
+
+    if not scored:
+        return "News unavailable right now."
+
+    icon = {1: "🟢", -1: "🔴", 0: "⚪"}
+    msg = f"📰 NEWS REPORT\n\nSentiment: {direction}\n\n"
+
+    for i, (h, s) in enumerate(scored, 1):
+        msg += f"{i}. {icon[s]} {h}\n\n"
+
+    msg += "🟢 gold-positive  🔴 gold-negative  ⚪ neutral/unclear"
+    return msg
+
+
+def report_bias():
+    label, reasons = compute_bias()
+    msg = f"📊 MARKET BIAS\n\n{label}\n"
+    if reasons:
+        msg += "\nWhy:\n" + "\n".join(f"  • {r}" for r in reasons)
+    return msg
+
+
+def report_liquidity():
+    ctx = gather()
+    if ctx is None:
+        return NO_DATA
+    return f"💧 LIQUIDITY REPORT\n\nPrice: {ctx['price']:.2f}\n\n{liquidity_text(ctx)}"
+
+
+def report_ob():
+    ctx = gather()
+    if ctx is None:
+        return NO_DATA
+    return (
+        f"🧱 ORDER BLOCK REPORT\n\nPrice: {ctx['price']:.2f}\n\n"
+        + fmt_zones([z for z in ctx["obs"]], "No valid candidate OB nearby.")
+        + "\n\n(Only unmitigated zones are shown.)"
+    )
+
+
+def report_fvg():
+    ctx = gather()
+    if ctx is None:
+        return NO_DATA
+    return (
+        f"⚡ FVG REPORT\n\nPrice: {ctx['price']:.2f}\n\n"
+        + fmt_zones(ctx["fvgs"], "No unfilled FVG nearby.")
+        + "\n\n(Only unfilled gaps are shown.)"
+    )
+
+
+def report_entry():
+    ctx = gather()
+    if ctx is None:
+        return NO_DATA
+
+    bias, _ = compute_bias()
+
+    return (
+        "🎯 TECHNICAL ANALYSIS + SCENARIO\n\n"
+        f"Price: {ctx['price']:.2f}   ATR(1H): {ctx['atr']:.2f}\n"
+        f"Bias : {bias}\n\n"
+        "ORDER BLOCKS:\n" + fmt_zones(ctx["obs"], "None nearby") + "\n\n"
+        "FAIR VALUE GAPS:\n" + fmt_zones(ctx["fvgs"], "None nearby") + "\n\n"
+        "LIQUIDITY:\n" + liquidity_text(ctx) + "\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        + build_plan(ctx, bias) + "\n\n"
+        + DISCLAIMER
+    )
+
+
+def report_final():
+    ctx = gather()
+    if ctx is None:
+        return NO_DATA
+
+    bias, reasons = compute_bias()
+    news_dir, scored = news_analysis()
+
+    b, n = bias_dir(bias), 0
+    if "BULLISH" in news_dir:
+        n = 1
+    elif "BEARISH" in news_dir:
+        n = -1
+
+    if b != 0 and n != 0 and b == n:
+        alignment = "ALIGNED (bias and news agree)"
+    elif b != 0 and n != 0 and b != n:
+        alignment = "CONFLICT (bias and news disagree - lower confidence)"
     else:
-        msg += f"❌ FINAL: NO TRADE - RUK JAO\n\n"
-        msg += f"Wajah: Bias Neutral hai, koi clear Setup nahi.\n"
-        msg += f"Boss, aaj paisa bachana hi profit hai. Kal phir dekhenge."
+        alignment = "PARTIAL / UNCLEAR"
 
-    msg += f"\n━━━━━━━━━━━━━━\n👑 Manager ka hukum akhri hai."
-    await update.message.reply_text(msg)
+    last_ts = ctx["h1"].index[-1]
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("POORI TEAM HAZIR HAI:\n/news = 1 - Khabar\n/bias = 2 - Bias\n/liquidity = 3 - Liquidity\n/ob = 4 - SMC\n/entry = 5 - Entry\n/final = 6 - Manager Final")
+    msg = (
+        "👑 MANAGER FINAL REPORT\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💰 GOLD: {ctx['price']:.2f}  ({last_source()})\n"
+        f"🕒 Last candle: {fmt_time(last_ts)} PKT\n"
+    )
+
+    note = stale_note(ctx["h1"])
+    if note:
+        msg += note + "\n"
+
+    msg += (
+        f"\n📰 NEWS: {news_dir}\n"
+        f"📊 BIAS: {bias}\n"
+        f"🤝 ALIGNMENT: {alignment}\n\n"
+        "💧 LIQUIDITY:\n" + liquidity_text(ctx) + "\n\n"
+        "🧱 ORDER BLOCKS:\n" + fmt_zones(ctx["obs"], "None nearby") + "\n\n"
+        "⚡ FAIR VALUE GAPS:\n" + fmt_zones(ctx["fvgs"], "None nearby") + "\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🎯 SCENARIO:\n" + build_plan(ctx, bias) + "\n\n"
+        + DISCLAIMER
+    )
+
+    return msg
+
+
+def report_start():
+    return (
+        "🥇 GOLD ANALYSIS BOT V3.0\n\n"
+        "/news - News + sentiment\n"
+        "/bias - Market bias (with reasons)\n"
+        "/liquidity - Liquidity levels\n"
+        "/ob - Order blocks\n"
+        "/fvg - Fair value gaps\n"
+        "/entry - Technical analysis + scenario\n"
+        "/final - Full manager report\n\n"
+        "Educational use only. Not financial advice."
+    )
+
+
+# ==========================================
+# TELEGRAM
+# ==========================================
+
+def split_text(text, limit=TG_LIMIT):
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    parts.append(text)
+    return parts
+
+
+def make_handler(func):
+    async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        if msg is None:
+            return
+
+        try:
+            await msg.chat.send_action(ChatAction.TYPING)
+        except Exception:
+            pass
+
+        try:
+            # Heavy work runs in a thread so the bot never freezes
+            text = await asyncio.to_thread(func)
+        except Exception:
+            log.exception("Handler error in %s", func.__name__)
+            text = "⚠️ Something went wrong. Please try again in a minute."
+
+        for part in split_text(text):
+            await msg.reply_text(part)
+
+    return handler
+
+
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    log.error("Telegram error: %s", context.error)
+
+
+COMMANDS = {
+    "start": report_start,
+    "help": report_start,
+    "news": report_news,
+    "bias": report_bias,
+    "liquidity": report_liquidity,
+    "ob": report_ob,
+    "fvg": report_fvg,
+    "entry": report_entry,
+    "final": report_final,
+}
+
+
+def main():
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+
+    if not token:
+        raise ValueError("BOT_TOKEN environment variable missing.")
+
+    app = ApplicationBuilder().token(token).build()
+
+    for name, func in COMMANDS.items():
+        app.add_handler(CommandHandler(name, make_handler(func)))
+
+    app.add_error_handler(on_error)
+
+    log.info("Gold Analysis Bot V3.0 started!")
+    app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
-    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-    app = ApplicationBuilder().token(token).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("news", news))
-    app.add_handler(CommandHandler("bias", bias))
-    app.add_handler(CommandHandler("liquidity", liquidity))
-    app.add_handler(CommandHandler("ob", ob))
-    app.add_handler(CommandHandler("entry", entry))
-    app.add_handler(CommandHandler("final", final))
-    app.run_polling()
+    main()
