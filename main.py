@@ -1,5 +1,5 @@
 """
-GOLD ANALYSIS BOT V3.0
+GOLD ANALYSIS BOT V3.1
 Educational market analysis only - NOT financial advice.
 
 Requirements: see requirements.txt
@@ -7,6 +7,7 @@ Environment variable: BOT_TOKEN (or TELEGRAM_BOT_TOKEN)
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -44,14 +45,20 @@ NEWS_QUERIES = [
     "Federal Reserve dollar Treasury yields when:2d",
 ]
 
-CACHE_TTL = {"1h": 300, "1d": 900}  # seconds
+CACHE_TTL = {"1h": 60, "1d": 900}  # seconds
 NEWS_TTL = 600
+
+# Live spot gold (XAU/USD) reference price: free, no API key.
+SPOT_URL = "https://xaus.com/api/v1/spot?compact=1"
+SPOT_TTL = 30  # seconds
+MAX_BASIS = 80.0  # if futures-spot gap is bigger than this, do not trust it
 TG_LIMIT = 4000  # Telegram max is 4096 characters per message
 LOCAL_TZ = "Asia/Karachi"
 
 _cache = {}
 _cache_lock = threading.Lock()
 _news_cache = {"t": 0, "items": []}
+_spot_cache = {"t": 0, "data": None}
 
 
 # ==========================================
@@ -117,6 +124,47 @@ def last_source():
     with _cache_lock:
         hit = _cache.get(("1h", "30d"))
     return hit["symbol"] if hit else "unknown"
+
+
+def get_spot():
+    """
+    Live spot gold price (XAU/USD) from a free public API.
+    Returns {"price": float, "stale": bool, "age": seconds or None} or None.
+    """
+    now = time.time()
+
+    if now - _spot_cache["t"] < SPOT_TTL and _spot_cache["data"]:
+        return _spot_cache["data"]
+
+    try:
+        req = urllib.request.Request(
+            SPOT_URL, headers={"User-Agent": "Mozilla/5.0 GoldAnalysisBot"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            j = json.loads(r.read().decode("utf-8"))
+
+        price = j.get("spot_usd_oz")
+        if price is None:
+            price = (j.get("xau") or {}).get("price")
+        price = float(price)
+
+        state = j.get("data_state") or {}
+        status = str(state.get("status", "")).lower()
+
+        if price <= 0 or status == "unavailable":
+            return None
+
+        data = {
+            "price": price,
+            "stale": status == "stale" or bool(j.get("stale")),
+            "age": state.get("age_seconds"),
+        }
+        _spot_cache.update(t=now, data=data)
+        return data
+
+    except Exception as e:
+        log.warning("Spot price error: %s", e)
+        return _spot_cache["data"] if now - _spot_cache["t"] < 300 else None
 
 
 def fmt_time(ts):
@@ -505,6 +553,23 @@ def gather():
     if h1 is None or len(h1) < 60:
         return None
 
+    # If data comes from futures (GC=F), shift every candle so that
+    # all levels/zones match live SPOT gold (what brokers show as XAUUSD).
+    basis = 0.0
+    spot = get_spot()
+    futures_close = float(h1["Close"].iloc[-1])
+    source = last_source()
+    adjusted = False
+
+    if spot and source == "GC=F":
+        gap = futures_close - spot["price"]
+        if abs(gap) <= MAX_BASIS:
+            h1 = h1 - gap  # copy; cached original stays untouched
+            basis = gap
+            adjusted = True
+        else:
+            log.warning("Futures-spot gap %.2f too large, not adjusting", gap)
+
     price = float(h1["Close"].iloc[-1])
 
     a = atr(h1).iloc[-1]
@@ -521,6 +586,10 @@ def gather():
     return {
         "h1": h1,
         "price": price,
+        "spot": spot,
+        "source": source,
+        "basis": basis,
+        "adjusted": adjusted,
         "atr": a,
         "upper": upper[:3],
         "lower": lower[:3],
@@ -552,6 +621,41 @@ def fmt_zones(zones, empty):
             f"  ({fmt_time(z['time'])}){flag}"
         )
     return "\n".join(lines)
+
+
+def price_tag(ctx):
+    if ctx.get("adjusted"):
+        return " (spot-adjusted)"
+    if ctx.get("source") == "GC=F":
+        return " (FUTURES, not adjusted)"
+    return ""
+
+
+def price_block(ctx):
+    spot = ctx.get("spot")
+    lines = []
+
+    if ctx.get("adjusted"):
+        lines.append(f"💰 GOLD (spot): {ctx['price']:.2f}")
+        lines.append(
+            f"🔧 Data is futures (GC=F); all levels shifted {-ctx['basis']:+.2f} to match spot."
+        )
+    elif ctx.get("source") == "GC=F":
+        lines.append(f"💰 GOLD (FUTURES GC=F): {ctx['price']:.2f}")
+        lines.append(
+            "⚠️ Spot feed unavailable. Futures are usually higher than broker "
+            "XAUUSD, and levels are NOT adjusted."
+        )
+    else:
+        lines.append(f"💰 GOLD (spot): {ctx['price']:.2f}  ({ctx['source']})")
+
+    if spot:
+        if not ctx.get("adjusted"):
+            lines.append(f"📡 Live spot ref: {spot['price']:.2f}")
+        if spot.get("stale"):
+            lines.append("⚠️ Spot feed looks stale.")
+
+    return "\n".join(lines) + "\n"
 
 
 def liquidity_text(ctx):
@@ -667,7 +771,10 @@ def report_liquidity():
     ctx = gather()
     if ctx is None:
         return NO_DATA
-    return f"💧 LIQUIDITY REPORT\n\nPrice: {ctx['price']:.2f}\n\n{liquidity_text(ctx)}"
+    return (
+        f"💧 LIQUIDITY REPORT\n\nPrice: {ctx['price']:.2f}{price_tag(ctx)}\n\n"
+        f"{liquidity_text(ctx)}"
+    )
 
 
 def report_ob():
@@ -675,7 +782,7 @@ def report_ob():
     if ctx is None:
         return NO_DATA
     return (
-        f"🧱 ORDER BLOCK REPORT\n\nPrice: {ctx['price']:.2f}\n\n"
+        f"🧱 ORDER BLOCK REPORT\n\nPrice: {ctx['price']:.2f}{price_tag(ctx)}\n\n"
         + fmt_zones([z for z in ctx["obs"]], "No valid candidate OB nearby.")
         + "\n\n(Only unmitigated zones are shown.)"
     )
@@ -686,7 +793,7 @@ def report_fvg():
     if ctx is None:
         return NO_DATA
     return (
-        f"⚡ FVG REPORT\n\nPrice: {ctx['price']:.2f}\n\n"
+        f"⚡ FVG REPORT\n\nPrice: {ctx['price']:.2f}{price_tag(ctx)}\n\n"
         + fmt_zones(ctx["fvgs"], "No unfilled FVG nearby.")
         + "\n\n(Only unfilled gaps are shown.)"
     )
@@ -701,7 +808,7 @@ def report_entry():
 
     return (
         "🎯 TECHNICAL ANALYSIS + SCENARIO\n\n"
-        f"Price: {ctx['price']:.2f}   ATR(1H): {ctx['atr']:.2f}\n"
+        f"Price: {ctx['price']:.2f}{price_tag(ctx)}   ATR(1H): {ctx['atr']:.2f}\n"
         f"Bias : {bias}\n\n"
         "ORDER BLOCKS:\n" + fmt_zones(ctx["obs"], "None nearby") + "\n\n"
         "FAIR VALUE GAPS:\n" + fmt_zones(ctx["fvgs"], "None nearby") + "\n\n"
@@ -738,8 +845,8 @@ def report_final():
     msg = (
         "👑 MANAGER FINAL REPORT\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        f"💰 GOLD: {ctx['price']:.2f}  ({last_source()})\n"
-        f"🕒 Last candle: {fmt_time(last_ts)} PKT\n"
+        + price_block(ctx)
+        + f"🕒 Last candle: {fmt_time(last_ts)} PKT\n"
     )
 
     note = stale_note(ctx["h1"])
@@ -761,9 +868,44 @@ def report_final():
     return msg
 
 
+def report_price():
+    ctx = gather()
+    spot = get_spot()
+
+    if ctx is None and spot is None:
+        return NO_DATA
+
+    lines = ["💰 GOLD PRICE CHECK", ""]
+
+    if spot:
+        tag = "  [STALE]" if spot.get("stale") else ""
+        lines.append(f"Live spot (XAU/USD): {spot['price']:.2f}{tag}")
+    else:
+        lines.append("Live spot feed: unavailable")
+
+    if ctx:
+        raw = ctx["price"] + ctx["basis"]  # last close straight from Yahoo
+        lines.append(f"Yahoo {ctx['source']} last close: {raw:.2f}")
+        if spot:
+            lines.append(f"Gap (Yahoo - spot): {raw - spot['price']:+.2f}")
+        lines.append(f"Last 1H candle: {fmt_time(ctx['h1'].index[-1])} PKT")
+
+        note = stale_note(ctx["h1"])
+        if note:
+            lines.append(note)
+
+    lines += [
+        "",
+        "Broker XAUUSD can differ from spot by about 0.3-1.5 points (spread/feed).",
+        "Yahoo futures (GC=F) are normally higher than spot by roughly 10-25 points.",
+    ]
+    return "\n".join(lines)
+
+
 def report_start():
     return (
-        "🥇 GOLD ANALYSIS BOT V3.0\n\n"
+        "🥇 GOLD ANALYSIS BOT V3.1\n\n"
+        "/price - Live price check (spot vs futures)\n"
         "/news - News + sentiment\n"
         "/bias - Market bias (with reasons)\n"
         "/liquidity - Liquidity levels\n"
@@ -822,6 +964,7 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 COMMANDS = {
     "start": report_start,
     "help": report_start,
+    "price": report_price,
     "news": report_news,
     "bias": report_bias,
     "liquidity": report_liquidity,
@@ -845,7 +988,7 @@ def main():
 
     app.add_error_handler(on_error)
 
-    log.info("Gold Analysis Bot V3.0 started!")
+    log.info("Gold Analysis Bot V3.1 started!")
     app.run_polling(drop_pending_updates=True)
 
 
