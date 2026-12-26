@@ -1,5 +1,5 @@
 """
-GOLD ANALYSIS BOT V6.0
+GOLD ANALYSIS BOT V6.1
 Educational XAUUSD (spot gold) analysis bot.
 Data source: XAUS XAU/USD chart API (no API key required).
 Market data may be delayed/incomplete. Liquidity levels are
@@ -35,7 +35,7 @@ CACHE_SECONDS = 90
 TELEGRAM_LIMIT = 3900
 MIN_RR = 1.5
 MAX_ZONE_ATR = 2.0
-CHART_ZONE_ATR = 2.2    # is se door wala zone chart par nahi dikhega
+CHART_ZONE_ATR = 2.2
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -63,7 +63,7 @@ def download_data(force=False):
     request = urllib.request.Request(
         f"{DATA_URL}?{params}",
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/6.0)",
+            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/6.1)",
             "Accept": "application/json",
         },
     )
@@ -128,7 +128,7 @@ def data_age_note(df):
         if age_hours <= 4:
             return ""
         if now.dayofweek >= 5:
-            return "ℹ️ Weekend hai, gold market band hai. Ye aakhri available data hai."
+            return "ℹ️ Weekend/chhutti hai, gold market band hai. Ye aakhri available data hai."
         return f"⚠️ Data warning: aakhri candle taqreeban {age_hours:.1f} ghantay purani hai."
     except Exception:
         return ""
@@ -308,9 +308,11 @@ def make_scenarios(a):
     p, av, bias = a["price"], a["atr"], a["bias"]
     near_support = a["support"][0]["price"] if a["support"] else p - av
     near_resistance = a["resistance"][0]["price"] if a["resistance"] else p + av
-    # Target resistance se aagay nahi, aur boht door bhi nahi
-    target_up = min(near_resistance, p + 1.2 * av)
-    target_down = max(near_support, p - 1.2 * av)
+    next_support = a["support"][1]["price"] if len(a["support"]) > 1 else near_support - 0.8 * av
+    next_resistance = a["resistance"][1]["price"] if len(a["resistance"]) > 1 else near_resistance + 0.8 * av
+    # Target seedha resistance/support par, agar wo boht door na ho
+    target_up = near_resistance if near_resistance <= p + 1.5 * av else p + 1.2 * av
+    target_down = near_support if near_support >= p - 1.5 * av else p - 1.2 * av
     if "BULLISH" in bias:
         primary = {
             "name": "Bullish conditional path",
@@ -321,7 +323,8 @@ def make_scenarios(a):
         }
         alternate = {
             "name": "Bearish alternate path",
-            "points": [(p, "Now"), (p - 0.45 * av, "Weakness"), (target_down, "Support")],
+            "points": [(p, "Now"), (near_support, "Support test"),
+                       (next_support, "Tootay to")],
             "condition": "H1 candle support ke neeche close kare to bullish idea kamzor.",
             "invalid": near_support - 0.25 * av,
         }
@@ -335,7 +338,8 @@ def make_scenarios(a):
         }
         alternate = {
             "name": "Bullish alternate path",
-            "points": [(p, "Now"), (p + 0.45 * av, "Strength"), (target_up, "Resistance")],
+            "points": [(p, "Now"), (near_resistance, "Resistance test"),
+                       (next_resistance, "Tootay to")],
             "condition": "H1 candle resistance ke upar close kare to bearish idea kamzor.",
             "invalid": near_resistance + 0.25 * av,
         }
@@ -350,7 +354,7 @@ def make_scenarios(a):
         alternate = {
             "name": "Breakout watch",
             "points": [(p, "Now"), (target_up, "Break watch"),
-                       (target_up + 0.6 * av, "Extension")],
+                       (next_resistance, "Extension")],
             "condition": "H1 close range ke bahar aur retest confirmation zaroori.",
             "invalid": near_resistance,
         }
@@ -397,17 +401,32 @@ def levels_text(items):
         for x in items
     )
 
-def zones_text(zones):
+def zones_text(zones, price=None):
     if not zones:
         return " Koi qareebi valid OB/FVG candidate nahi mila."
-    return "\n".join(f" • {z['side']} {z['kind']}: {z['low']:.2f} – {z['high']:.2f}" for z in zones)
+    lines = []
+    for z in zones:
+        line = f" • {z['side']} {z['kind']}: {z['low']:.2f} – {z['high']:.2f}"
+        if price is not None:
+            mid = (z["low"] + z["high"]) / 2
+            dist = abs(price - mid)
+            side = "neeche" if mid < price else "upar"
+            line += f" (price se {dist:.0f} {side})"
+        lines.append(line)
+    return "\n".join(lines)
+
+def weak_liquidity_note(a):
+    levels = a["support"] + a["resistance"]
+    if levels and all(x["touches"] <= 1 for x in levels):
+        return "⚠️ Koi mazboot liquidity level nahi mila, saaray kamzor hain. In par zyada bharosa na karein."
+    return ""
 
 def report(a):
     s = a["structure"]
     primary, alternate = make_scenarios(a)
     plan = make_entry_plan(a)
     lines = [
-        "🥇 XAUUSD GOLD ANALYSIS BOT V6.0",
+        "🥇 XAUUSD GOLD ANALYSIS BOT V6.1",
         f"Price: {a['price']:.2f} USD",
         f"Timeframe: H1 | Last candle: {time_text(a['df'].index[-1])}",
         f"RSI(14): {a['rsi']:.1f} | ATR(14): {a['atr']:.2f}",
@@ -421,14 +440,20 @@ def report(a):
         levels_text(a["support"]),
         "💧 Resistance / possible buy-side liquidity:",
         levels_text(a["resistance"]),
+    ]
+    note_weak = weak_liquidity_note(a)
+    if note_weak:
+        lines.append(note_weak)
+    lines += [
         "", "🧱 OB / FVG candidates:",
-        zones_text(a["zones"]),
+        zones_text(a["zones"], a["price"]),
         "", "🧭 Possible price path, PRIMARY:",
         primary["name"],
         " → ".join(f"{label}: {price:.2f}" for price, label in primary["points"]),
         "Condition: " + primary["condition"],
         "Invalidation reference: " + (f"{primary['invalid']:.2f}" if primary["invalid"] else "Range ke bahar close"),
         "", "↔️ Alternate scenario:",
+        alternate["name"],
         " → ".join(f"{label}: {price:.2f}" for price, label in alternate["points"]),
         "Condition: " + alternate["condition"],
         "", "🎯 Conditional zone plan (automatic signal nahi):",
@@ -463,13 +488,18 @@ def short_report(a, heading):
         return (f"Bias: {a['bias']}\nStructure: {a['structure']['trend']}\n"
                 f"RSI: {a['rsi']:.1f}\n" + "\n".join("• " + x for x in a["reasons"]))
     if heading == "liquidity":
-        return ("Possible support / sell-side proxy:\n" + levels_text(a["support"])
-                + "\n\nPossible resistance / buy-side proxy:\n" + levels_text(a["resistance"])
-                + "\n\nActual order book liquidity is not available from this data source.")
+        text = ("Possible support / sell-side proxy:\n" + levels_text(a["support"])
+                + "\n\nPossible resistance / buy-side proxy:\n" + levels_text(a["resistance"]))
+        note_weak = weak_liquidity_note(a)
+        if note_weak:
+            text += "\n\n" + note_weak
+        return text + "\n\nActual order book liquidity is not available from this data source."
     if heading == "ob":
-        return "OB candidates:\n" + zones_text([z for z in a["zones"] if z["kind"] == "OB"])
+        return "OB candidates:\n" + zones_text(
+            [z for z in a["zones"] if z["kind"] == "OB"], a["price"])
     if heading == "fvg":
-        return "FVG candidates:\n" + zones_text([z for z in a["zones"] if z["kind"] == "FVG"])
+        return "FVG candidates:\n" + zones_text(
+            [z for z in a["zones"] if z["kind"] == "FVG"], a["price"])
     if heading == "entry":
         p = make_entry_plan(a)
         if not p:
@@ -520,13 +550,12 @@ def build_chart(a, bars=90):
     y_min, y_max = y_min - pad, y_max + pad
     label_gap = (y_max - y_min) * 0.04
 
-    # Weekend / market band walay gap par nishaan
     times = d.index
     for i in range(1, n):
         gap_hours = (times[i] - times[i - 1]).total_seconds() / 3600
         if gap_hours > 6:
             ax.axvspan(i - 0.5, i + 0.5, facecolor="#334155", alpha=0.35, zorder=0)
-            ax.text(i, y_max - label_gap * 0.5, "WEEKEND\nmarket band",
+            ax.text(i, y_max - label_gap * 0.5, "MARKET BAND\nweekend/chhutti",
                     color="#cbd5e1", fontsize=7.5, ha="center", va="top",
                     fontweight="bold", zorder=2)
 
@@ -564,7 +593,6 @@ def build_chart(a, bars=90):
     ax.plot(x, d["EMA20"].to_numpy(), color="#facc15", linewidth=1.3, zorder=5)
     ax.plot(x, d["EMA50"].to_numpy(), color="#e879f9", linewidth=1.3, zorder=5)
 
-    # Liquidity levels; price ke boht qareeb wala NOW mein mila do
     liq_labels = []
     near_price_note = ""
     for lv in a["support"]:
@@ -617,7 +645,6 @@ def build_chart(a, bars=90):
                         arrowprops=dict(arrowstyle="-", color=color, lw=0.8),
                         bbox=dict(facecolor="#0b1020", edgecolor=color, alpha=0.9, pad=2))
 
-    # Primary ke naam upar, alternate ke naam neeche, lekin qareeb
     draw_path(primary, "#f8fafc", "--", [30, 30, 30, 30])
     draw_path(alternate, "#c4b5fd", ":", [-46, -46, -46], skip_first_label=True)
     ax.text(n + 14, y_max - label_gap * 1.4, "Safed = primary path",
@@ -658,8 +685,13 @@ def build_chart(a, bars=90):
         Line2D([0], [0], color="#c4b5fd", linestyle=":", label="Alternate scenario"),
         Line2D([0], [0], color="#38bdf8", linestyle=":", label="Support liquidity proxy"),
         Line2D([0], [0], color="#f59e0b", linestyle=":", label="Resistance liquidity proxy"),
-        Line2D([0], [0], color="#16a34a", label="Bullish OB/FVG zone"),
-        Line2D([0], [0], color="#ef4444", label="Bearish OB/FVG zone"),
+    ]
+    if chart_zones:
+        legend += [
+            Line2D([0], [0], color="#16a34a", label="Bullish OB/FVG zone"),
+            Line2D([0], [0], color="#ef4444", label="Bearish OB/FVG zone"),
+        ]
+    legend += [
         Line2D([0], [0], color="#facc15", label="EMA20"),
         Line2D([0], [0], color="#e879f9", label="EMA50"),
     ]
@@ -676,7 +708,7 @@ def build_chart(a, bars=90):
 
 # ---------------- TELEGRAM HANDLERS ----------------
 HELP = (
-    "🥇 XAUUSD GOLD ANALYSIS BOT V6.0\n\n"
+    "🥇 XAUUSD GOLD ANALYSIS BOT V6.1\n\n"
     "/final — Complete analysis + chart\n"
     "/chart — Chart with possible price paths\n"
     "/price — Current data price\n"
@@ -762,7 +794,7 @@ def main():
     for name in ["final", "price", "bias", "liquidity", "ob", "fvg", "entry", "status"]:
         app.add_handler(CommandHandler(name, report_handler))
     app.add_error_handler(error_handler)
-    log.info("XAUUSD Gold Analysis Bot V6.0 starting")
+    log.info("XAUUSD Gold Analysis Bot V6.1 starting")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
