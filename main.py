@@ -1,5 +1,5 @@
 """
-GOLD ANALYSIS BOT V5.0
+GOLD ANALYSIS BOT V5.1
 Educational XAUUSD (spot gold) analysis bot.
 Data source: XAUS XAU/USD chart API (no API key required).
 Market data may be delayed/incomplete. Liquidity levels are
@@ -33,8 +33,9 @@ DATA_URL = "https://xaus.com/api/v1/chart"
 TIMEZONE = "Asia/Karachi"
 CACHE_SECONDS = 90
 TELEGRAM_LIMIT = 3900
-MIN_RR = 1.5            # is se kam R:R wala TP nahi dikhayenge
-MAX_ZONE_ATR = 2.0      # entry zone price se is se zyada door ho to ignore
+MIN_RR = 1.5
+MAX_ZONE_ATR = 2.0
+CHART_ZONE_ATR = 3.0    # is se door wala zone chart par nahi dikhega
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -45,7 +46,7 @@ log = logging.getLogger("goldbot")
 
 _cache = {"time": 0.0, "df": None}
 _cache_lock = threading.Lock()
-_chart_semaphore = asyncio.Semaphore(1)   # ek waqt mein sirf ek chart
+_chart_semaphore = asyncio.Semaphore(1)
 
 # ---------------- DATA ----------------
 def _cached():
@@ -62,7 +63,7 @@ def download_data(force=False):
     request = urllib.request.Request(
         f"{DATA_URL}?{params}",
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/5.0)",
+            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/5.1)",
             "Accept": "application/json",
         },
     )
@@ -126,7 +127,6 @@ def data_age_note(df):
         age_hours = (now - last).total_seconds() / 3600
         if age_hours <= 4:
             return ""
-        # Saturday/Sunday ko market band hoti hai, warning mat do
         if now.dayofweek >= 5:
             return "ℹ️ Weekend hai, gold market band hai. Ye aakhri available data hai."
         return f"⚠️ Data warning: aakhri candle taqreeban {age_hours:.1f} ghantay purani hai."
@@ -138,7 +138,6 @@ def add_indicators(df):
     d = df.copy()
     close = d["Close"]
     delta = close.diff()
-    # Wilder RSI (TradingView wala tareeka)
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
@@ -191,7 +190,6 @@ def detect_structure(df):
         result["trend"] = "BULLISH"
     elif lh and ll:
         result["trend"] = "BEARISH"
-    # BOS sirf tab jab break pichli 6 candles ke andar hua ho
     closes = tail["Close"].to_numpy()
     last_high, last_low = highs[-1][1], lows[-1][1]
     recent = closes[-7:]
@@ -206,7 +204,6 @@ def detect_structure(df):
     return result
 
 def detect_zones(df, max_zones=6):
-    """OB/FVG candidates. df mein indicators pehle se honay chahiyein."""
     d = df.tail(180).reset_index()
     atr_series = d["ATR"].to_numpy()
     zones = []
@@ -214,13 +211,11 @@ def detect_zones(df, max_zones=6):
         av = atr_series[i]
         if not np.isfinite(av) or av <= 0:
             continue
-        # Bullish FVG
         if float(d.loc[i, "Low"]) - float(d.loc[i - 2, "High"]) > 0.18 * av:
             lo, hi = float(d.loc[i - 2, "High"]), float(d.loc[i, "Low"])
             later = d.loc[i + 1:]
             if later.empty or not (later["Low"] <= lo).any():
                 zones.append({"kind": "FVG", "side": "BULLISH", "low": lo, "high": hi, "index": i})
-        # Bearish FVG
         if float(d.loc[i - 2, "Low"]) - float(d.loc[i, "High"]) > 0.18 * av:
             lo, hi = float(d.loc[i, "High"]), float(d.loc[i - 2, "Low"])
             later = d.loc[i + 1:]
@@ -245,7 +240,6 @@ def detect_zones(df, max_zones=6):
              if (z["side"] == "BULLISH" and z["low"] < price)
              or (z["side"] == "BEARISH" and z["high"] > price)]
     valid.sort(key=lambda z: abs(price - (z["low"] + z["high"]) / 2))
-    # Overlapping / dohraaye hue zones hatao
     picked = []
     for z in valid:
         overlap = any(
@@ -298,7 +292,7 @@ def analyse_market(df):
     return {
         "df": d, "price": price, "atr": atr_v, "rsi": rsi, "bias": bias,
         "reasons": reasons, "structure": structure,
-        "support": support[:3], "resistance": resistance[:3],
+        "support": support[:2], "resistance": resistance[:2],
         "zones": detect_zones(d),
     }
 
@@ -400,7 +394,7 @@ def report(a):
     primary, alternate = make_scenarios(a)
     plan = make_entry_plan(a)
     lines = [
-        "🥇 XAUUSD GOLD ANALYSIS BOT V5.0",
+        "🥇 XAUUSD GOLD ANALYSIS BOT V5.1",
         f"Price: {a['price']:.2f} USD",
         f"Timeframe: H1 | Last candle: {time_text(a['df'].index[-1])}",
         f"RSI(14): {a['rsi']:.1f} | ATR(14): {a['atr']:.2f}",
@@ -480,21 +474,21 @@ def short_report(a, heading):
 
 # ---------------- CHART ----------------
 def spread_labels(items, min_gap):
-    """Labels ko upar neeche kar ke overlap khatam karo.
-    items: list of [y, text, color]"""
     items = sorted(items, key=lambda x: x[0])
     for i in range(1, len(items)):
         if items[i][0] - items[i - 1][0] < min_gap:
             items[i][0] = items[i - 1][0] + min_gap
     return items
 
-def build_chart(a, bars=110):
+def build_chart(a, bars=90):
     d = a["df"].tail(bars)
     n = len(d)
     o, h, l, c = [d[k].to_numpy() for k in ["Open", "High", "Low", "Close"]]
     p, av = a["price"], a["atr"]
     primary, alternate = make_scenarios(a)
     plan = make_entry_plan(a)
+    chart_zones = [z for z in a["zones"]
+                   if abs((z["low"] + z["high"]) / 2 - p) <= CHART_ZONE_ATR * av]
 
     fig = Figure(figsize=(16, 9), dpi=150, facecolor="#0b1020")
     ax = fig.add_subplot(111)
@@ -511,21 +505,19 @@ def build_chart(a, bars=110):
     y_min, y_max = min(y_min, min(extra)), max(y_max, max(extra))
     pad = max((y_max - y_min) * 0.10, av * 0.5)
     y_min, y_max = y_min - pad, y_max + pad
-    label_gap = (y_max - y_min) * 0.035
+    label_gap = (y_max - y_min) * 0.04
 
-    # Right side scenario area ko halka sa alag rang do
-    ax.axvspan(n, n + 40, facecolor="#1e293b", alpha=0.55, zorder=0)
+    ax.axvspan(n, n + 42, facecolor="#1e293b", alpha=0.55, zorder=0)
     ax.axvline(n, color="#64748b", linestyle="--", linewidth=1)
-    ax.text(n + 20, y_max - label_gap * 0.4, "SCENARIO AREA (future data nahi)",
+    ax.text(n + 21, y_max - label_gap * 0.4, "SCENARIO AREA (future data nahi)",
             color="#94a3b8", fontsize=9, ha="center", va="top", fontweight="bold")
 
-    # Zones: poori width par halka rang, naam right side par
     zone_labels = []
-    for z in a["zones"]:
+    for z in chart_zones:
         color = "#16a34a" if z["side"] == "BULLISH" else "#ef4444"
         start = max(0, n - 45)
         ax.add_patch(Rectangle(
-            (start, z["low"]), n + 40 - start, z["high"] - z["low"],
+            (start, z["low"]), n + 42 - start, z["high"] - z["low"],
             facecolor=color, edgecolor=color, alpha=0.16,
             linestyle="--" if z["kind"] == "FVG" else "-",
             linewidth=1.4, zorder=1))
@@ -533,11 +525,10 @@ def build_chart(a, bars=110):
                             f"{z['side']} {z['kind']}  {z['low']:.1f} - {z['high']:.1f}",
                             color])
     for y, text, color in spread_labels(zone_labels, label_gap):
-        ax.text(n + 31, y, text, color="white", fontsize=8.5, va="center",
+        ax.text(n + 32, y, text, color="white", fontsize=8.5, va="center",
                 fontweight="bold", zorder=12,
                 bbox=dict(facecolor=color, edgecolor="none", alpha=0.85, pad=2.5))
 
-    # Candlesticks
     for i in range(n):
         color = "#22c55e" if c[i] >= o[i] else "#ef4444"
         ax.vlines(i, l[i], h[i], color=color, linewidth=0.9, zorder=3)
@@ -546,18 +537,15 @@ def build_chart(a, bars=110):
         ax.add_patch(Rectangle((i - 0.31, bottom), 0.62, height,
                                facecolor=color, edgecolor=color, zorder=4))
 
-    # EMA lines
     x = np.arange(n)
-    ax.plot(x, d["EMA20"].to_numpy(), color="#facc15", linewidth=1.2, label="EMA20", zorder=5)
-    ax.plot(x, d["EMA50"].to_numpy(), color="#38bdf8", linewidth=1.2, label="EMA50", zorder=5)
+    ax.plot(x, d["EMA20"].to_numpy(), color="#facc15", linewidth=1.2, zorder=5)
+    ax.plot(x, d["EMA50"].to_numpy(), color="#38bdf8", linewidth=1.2, zorder=5)
 
-    # Current price
     ax.axhline(p, color="white", linestyle=":", linewidth=1.4, zorder=6)
     ax.text(0.5, p, f" NOW {p:.2f} ", color="#111827", fontsize=9,
             va="bottom", fontweight="bold",
             bbox=dict(facecolor="white", edgecolor="none", pad=2), zorder=13)
 
-    # Liquidity levels, naam left side par box mein
     liq_labels = []
     for lv in a["support"]:
         if y_min <= lv["price"] <= y_max:
@@ -576,8 +564,7 @@ def build_chart(a, bars=110):
                 fontweight="bold", zorder=12,
                 bbox=dict(facecolor=color, edgecolor="none", alpha=0.9, pad=2.5))
 
-    # Scenario paths
-    def draw_path(path, color, linestyle):
+    def draw_path(path, color, linestyle, label_shift):
         pts = path["points"]
         xs = [n + 3 + i * 7 for i in range(len(pts))]
         ys = [v for v, _ in pts]
@@ -587,17 +574,17 @@ def build_chart(a, bars=110):
             ax.annotate("", xy=(xs[j + 1], ys[j + 1]), xytext=(xs[j], ys[j]),
                         arrowprops=dict(arrowstyle="->", color=color, lw=1.6,
                                         linestyle=linestyle), zorder=10)
+        offsets = [26, -40, 26, -40]
         for j, (xx, yy) in enumerate(zip(xs, ys)):
             ax.annotate(f"{pts[j][1]}\n{yy:.1f}", (xx, yy),
-                        xytext=(0, 10 if j % 2 == 0 else -24),
+                        xytext=(0, offsets[j % 4] + label_shift),
                         textcoords="offset points", color=color, fontsize=8,
                         ha="center", fontweight="bold", zorder=11,
-                        bbox=dict(facecolor="#0b1020", edgecolor=color, alpha=0.8, pad=2))
+                        bbox=dict(facecolor="#0b1020", edgecolor=color, alpha=0.85, pad=2))
 
-    draw_path(primary, "#f8fafc", "--")
-    draw_path(alternate, "#c4b5fd", ":")
+    draw_path(primary, "#f8fafc", "--", 0)
+    draw_path(alternate, "#c4b5fd", ":", -55)
 
-    # Entry / SL / TP
     if plan:
         plan_labels = [[plan["entry"], f"ENTRY {plan['entry']:.2f}", "#15803d"],
                        [plan["stop"], f"SL {plan['stop']:.2f}", "#b91c1c"]]
@@ -610,12 +597,16 @@ def build_chart(a, bars=110):
             ax.text(n + 1, y, f" {text} ", color="white", fontsize=8.5,
                     va="center", fontweight="bold", zorder=12,
                     bbox=dict(facecolor=color, edgecolor="none", alpha=0.9, pad=2.5))
+    else:
+        ax.text(n + 1, y_min + label_gap, " ENTRY PLAN NAHI, WAIT ",
+                color="white", fontsize=9, va="center", fontweight="bold", zorder=12,
+                bbox=dict(facecolor="#475569", edgecolor="none", alpha=0.9, pad=3))
 
     ticks = np.unique(np.linspace(0, n - 1, 8).astype(int))
     ax.set_xticks(ticks)
     ax.set_xticklabels([time_text(d.index[i]) for i in ticks],
                        rotation=15, ha="right", fontsize=8)
-    ax.set_xlim(-1, n + 40)
+    ax.set_xlim(-1, n + 42)
     ax.set_ylim(y_min, y_max)
     ax.set_title(f"XAUUSD Spot Gold | H1 | {a['bias']} | Price {p:.2f} | RSI {a['rsi']:.0f}",
                  color="white", fontsize=14, fontweight="bold")
@@ -645,7 +636,7 @@ def build_chart(a, bars=110):
 
 # ---------------- TELEGRAM HANDLERS ----------------
 HELP = (
-    "🥇 XAUUSD GOLD ANALYSIS BOT V5.0\n\n"
+    "🥇 XAUUSD GOLD ANALYSIS BOT V5.1\n\n"
     "/final — Complete analysis + chart\n"
     "/chart — Chart with possible price paths\n"
     "/price — Current data price\n"
@@ -731,7 +722,7 @@ def main():
     for name in ["final", "price", "bias", "liquidity", "ob", "fvg", "entry", "status"]:
         app.add_handler(CommandHandler(name, report_handler))
     app.add_error_handler(error_handler)
-    log.info("XAUUSD Gold Analysis Bot V5.0 starting")
+    log.info("XAUUSD Gold Analysis Bot V5.1 starting")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
