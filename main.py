@@ -1,535 +1,738 @@
-import os
-import json
-import math
-import urllib.request
-import urllib.parse
-import xml.etree.ElementTree as ET
+"""
+GOLD ANALYSIS BOT V4.0
+Educational XAUUSD (spot gold) analysis bot.
+Data source: XAUS XAU/USD chart API (no API key required).
+Important: market data may be delayed/incomplete. This bot does not access broker order-flow,
+real stop orders, or guaranteed future prices. Liquidity levels are technical proxies.
+"""
 
+import asyncio
+import io
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+import numpy as np
 import pandas as pd
+from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
+from matplotlib.lines import Line2D
 
 from telegram import Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    ContextTypes
+from telegram.constants import ChatAction
+from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+
+# ---------------- SETTINGS ----------------
+
+SYMBOL = "xau"               # XAUS chart API symbol for spot Gold / USD
+INTERVAL = "1h"
+PERIOD = "3mo"                # XAUS supports up to 3 months for 1h candles
+DATA_URL = "https://xaus.com/api/v1/chart"
+TIMEZONE = "Asia/Karachi"
+CACHE_SECONDS = 90
+TELEGRAM_LIMIT = 3900
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("goldbot")
 
-# ==========================================
-# GOLD ANALYSIS BOT V2.0
-# Educational market analysis
-# ==========================================
+_cache = {"time": 0.0, "df": None}
 
-SYMBOL = "XAUUSD"  # BiQuote market symbol
-NEWS_URL = (
-    "https://news.google.com/rss/search?q="
-    "gold+OR+USD+OR+Federal+Reserve"
-    "&hl=en-US&gl=US&ceid=US:en"
-)
 
-# ---------- MARKET DATA ----------
+# ---------------- DATA ----------------
 
-def get_data(interval="1h", period="30d"):
-    """Fetch XAUUSD candles from the public BiQuote OHLC endpoint (no API key)."""
+def download_data(force=False):
+    """Fetch XAU/USD 1-hour OHLC candles from XAUS without an API key."""
+    now = time.time()
+    if not force and _cache["df"] is not None and now - _cache["time"] < CACHE_SECONDS:
+        return _cache["df"].copy()
+
+    params = urllib.parse.urlencode({
+        "symbol": SYMBOL,
+        "range": PERIOD,
+        "interval": INTERVAL,
+    })
+    url = f"{DATA_URL}?{params}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/4.0)",
+            "Accept": "application/json",
+        },
+    )
+
     try:
-        # BiQuote supports 1h and 1d candles used by this bot.
-        # Its documented rolling window is up to 168 hourly / 500 daily bars.
-        if interval in ("1d", "1D", "day", "daily"):
-            api_interval = "1d"
-            limit = 500 if "6mo" in str(period).lower() else 180
-        elif interval in ("1h", "60m", "60min"):
-            api_interval = "1h"
-            limit = 168
-        else:
-            raise ValueError(f"Unsupported candle interval: {interval}")
-
-        url = (
-            "https://biquote.io/api/"
-            + urllib.parse.quote("XAUUSD", safe="")
-            + "/ohlc?"
-            + urllib.parse.urlencode({"interval": api_interval, "limit": limit})
-        )
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-        )
-
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=20) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
-        bars = payload.get("bars", []) if isinstance(payload, dict) else []
-        if not bars:
-            print("Market data error: BiQuote returned no XAUUSD candles.")
-            return None
+        if not isinstance(payload, dict):
+            log.error("XAUS returned an unexpected response type")
+            return _cache["df"].copy() if _cache["df"] is not None else None
 
-        df = pd.DataFrame(bars)
-        required = {"openTime", "open", "high", "low", "close"}
-        if not required.issubset(df.columns):
-            print("Market data error: unexpected BiQuote candle format.")
-            return None
+        data_state = payload.get("data_state") or {}
+        if data_state.get("status") == "unavailable":
+            log.error("XAUS chart data is currently unavailable: %s", data_state)
+            return _cache["df"].copy() if _cache["df"] is not None else None
 
-        # Ignore the still-forming candle so technical zones use completed bars.
-        if "isOpen" in df.columns:
-            df = df[df["isOpen"] != True]
+        points = payload.get("points") or []
+        if not points:
+            log.error("XAUS returned no XAU/USD chart candles")
+            return _cache["df"].copy() if _cache["df"] is not None else None
 
-        df["openTime"] = pd.to_datetime(df["openTime"], utc=True, errors="coerce")
-        df = df.dropna(subset=["openTime", "open", "high", "low", "close"])
-        df = df.set_index("openTime").sort_index()
+        df = pd.DataFrame(points)
+        required = ["t", "o", "h", "l", "c"]
+        if not all(column in df.columns for column in required):
+            log.error("XAUS response is missing OHLC fields: %s", list(df.columns))
+            return _cache["df"].copy() if _cache["df"] is not None else None
+
+        # XAUS chart timestamps are Unix seconds; convert them to UTC.
+        timestamps = pd.to_numeric(df["t"], errors="coerce")
+        df["Date"] = pd.to_datetime(timestamps, unit="s", utc=True, errors="coerce")
         df = df.rename(columns={
-            "open": "Open",
-            "high": "High",
-            "low": "Low",
-            "close": "Close"
+            "o": "Open",
+            "h": "High",
+            "l": "Low",
+            "c": "Close",
         })
-
+        df = df.set_index("Date")
         for column in ("Open", "High", "Low", "Close"):
             df[column] = pd.to_numeric(df[column], errors="coerce")
 
         df = df[["Open", "High", "Low", "Close"]].dropna()
-        if df.empty:
-            print("Market data error: no valid completed XAUUSD candles.")
-            return None
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        if len(df) < 80:
+            log.warning("XAUS returned too few valid candles: %s", len(df))
+            return _cache["df"].copy() if _cache["df"] is not None else None
 
+        # Do not silently label a non-hourly response as H1 data.
+        if payload.get("interval") not in (None, "1h"):
+            log.error("XAUS returned unexpected interval: %s", payload.get("interval"))
+            return _cache["df"].copy() if _cache["df"] is not None else None
+
+        _cache.update(time=now, df=df.copy())
+        log.info(
+            "Loaded %s XAU/USD H1 candles from XAUS; data_state=%s; source=%s",
+            len(df), data_state.get("status", "unspecified"), data_state.get("source", "unspecified")
+        )
         return df
 
-    except Exception as e:
-        print("Market data error (BiQuote):", repr(e))
-        return None
+    except urllib.error.HTTPError as exc:
+        log.error("XAUS HTTP error %s: %s", exc.code, exc.reason)
+    except urllib.error.URLError as exc:
+        log.error("XAUS connection error: %s", exc.reason)
+    except Exception:
+        log.exception("XAUS market data download failed")
+
+    return _cache["df"].copy() if _cache["df"] is not None else None
 
 
-def get_price():
-    df = get_data("1h", "5d")
-    if df is None:
-        return None
+def latest_price(df):
     return float(df["Close"].iloc[-1])
 
 
-# ---------- EMPLOYEE 1: NEWS ----------
-
-def get_news():
+def time_text(ts):
     try:
-        req = urllib.request.Request(
-            NEWS_URL,
-            headers={"User-Agent": "Mozilla/5.0"}
-        )
-
-        with urllib.request.urlopen(req, timeout=10) as r:
-            root = ET.fromstring(r.read())
-
-        results = []
-
-        for item in root.findall(".//item")[:6]:
-            title = item.findtext("title")
-            if title:
-                results.append(title)
-
-        return results
-
-    except Exception as e:
-        print("News error:", e)
-        return []
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(TIMEZONE).strftime("%d %b %Y, %H:%M PKT")
+    except Exception:
+        return str(ts)
 
 
-def news_analysis():
-    headlines = get_news()
-
-    bearish_words = [
-        "gold falls", "gold drops", "gold declines",
-        "dollar rises", "dollar gains",
-        "yields rise", "gold slides"
-    ]
-
-    bullish_words = [
-        "gold rises", "gold gains", "gold jumps",
-        "dollar falls", "dollar weakens",
-        "yields fall", "gold surges"
-    ]
-
-    score = 0
-
-    for headline in headlines:
-        h = headline.lower()
-
-        if any(w in h for w in bearish_words):
-            score -= 1
-
-        if any(w in h for w in bullish_words):
-            score += 1
-
-    if score < 0:
-        direction = "BEARISH"
-    elif score > 0:
-        direction = "BULLISH"
-    else:
-        direction = "NEUTRAL / UNCLEAR"
-
-    return direction, headlines
+def data_age_note(df):
+    try:
+        last = df.index[-1]
+        now = pd.Timestamp.now(tz="UTC")
+        age_hours = (now - last).total_seconds() / 3600
+        if age_hours > 4:
+            return f"⚠️ Data warning: aakhri candle taqreeban {age_hours:.1f} ghantay purani hai."
+    except Exception:
+        pass
+    return ""
 
 
-# ---------- EMPLOYEE 2: MARKET BIAS ----------
+# ---------------- INDICATORS ----------------
 
-def get_bias():
-    daily = get_data("1d", "6mo")
-    four_h = get_data("1h", "30d")
-
-    if daily is None or four_h is None:
-        return "DATA UNAVAILABLE"
-
-    if len(daily) < 21 or len(four_h) < 30:
-        return "INSUFFICIENT DATA"
-
-    daily_ma = daily["Close"].rolling(20).mean().iloc[-1]
-    daily_price = daily["Close"].iloc[-1]
-
-    recent_high = four_h["High"].tail(20).max()
-    recent_low = four_h["Low"].tail(20).min()
-    current = four_h["Close"].iloc[-1]
-
-    if daily_price > daily_ma and current > recent_high * 0.998:
-        return "BULLISH"
-
-    if daily_price < daily_ma and current < recent_low * 1.002:
-        return "BEARISH"
-
-    if daily_price > daily_ma:
-        return "MILD BULLISH"
-
-    if daily_price < daily_ma:
-        return "MILD BEARISH"
-
-    return "SIDEWAYS"
+def add_indicators(df):
+    d = df.copy()
+    close = d["Close"]
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    d["RSI"] = 100 - (100 / (1 + rs))
+    prev = close.shift(1)
+    tr = pd.concat([
+        d["High"] - d["Low"],
+        (d["High"] - prev).abs(),
+        (d["Low"] - prev).abs()
+    ], axis=1).max(axis=1)
+    d["ATR"] = tr.rolling(14).mean()
+    d["EMA20"] = close.ewm(span=20, adjust=False).mean()
+    d["EMA50"] = close.ewm(span=50, adjust=False).mean()
+    d["EMA200"] = close.ewm(span=200, adjust=False).mean()
+    return d
 
 
-# ---------- EMPLOYEE 3: LIQUIDITY ----------
-
-def find_swings(df, window=3):
-    highs = []
-    lows = []
-
-    for i in range(window, len(df) - window):
-        high = df["High"].iloc[i]
-        low = df["Low"].iloc[i]
-
-        if high >= df["High"].iloc[
-            i-window:i+window+1
-        ].max():
-            highs.append(float(high))
-
-        if low <= df["Low"].iloc[
-            i-window:i+window+1
-        ].min():
-            lows.append(float(low))
-
+def pivot_points(df, left=3, right=3):
+    highs, lows = [], []
+    h = df["High"].to_numpy()
+    l = df["Low"].to_numpy()
+    for i in range(left, len(df) - right):
+        if h[i] >= np.max(h[i-left:i+right+1]):
+            highs.append((i, float(h[i])))
+        if l[i] <= np.min(l[i-left:i+right+1]):
+            lows.append((i, float(l[i])))
     return highs, lows
 
 
-def liquidity_analysis():
-    df = get_data("1h", "30d")
+def cluster_prices(values, tolerance):
+    clusters = []
+    for value in sorted(values):
+        if clusters and abs(value - clusters[-1]["price"]) <= tolerance:
+            c = clusters[-1]
+            c["values"].append(value)
+            c["price"] = float(np.mean(c["values"]))
+        else:
+            clusters.append({"price": value, "values": [value]})
+    return [{"price": x["price"], "touches": len(x["values"])} for x in clusters]
 
-    if df is None or len(df) < 20:
-        return "Liquidity data unavailable"
 
-    highs, lows = find_swings(df)
+def detect_structure(df):
+    highs, lows = pivot_points(df.tail(180), 3, 3)
+    result = {"highs": highs, "lows": lows, "bos": None, "choch": None, "trend": "RANGE"}
+    if len(highs) < 2 or len(lows) < 2:
+        return result
+
+    hh = highs[-1][1] > highs[-2][1]
+    hl = lows[-1][1] > lows[-2][1]
+    lh = highs[-1][1] < highs[-2][1]
+    ll = lows[-1][1] < lows[-2][1]
+
+    if hh and hl:
+        result["trend"] = "BULLISH"
+    elif lh and ll:
+        result["trend"] = "BEARISH"
 
     price = float(df["Close"].iloc[-1])
-
-    upper = [x for x in highs if x > price]
-    lower = [x for x in lows if x < price]
-
-    upper = sorted(upper)[:3]
-    lower = sorted(lower, reverse=True)[:3]
-
-    return (
-        "BUY-SIDE LIQUIDITY:\n"
-        + (", ".join(f"{x:.2f}" for x in upper) or "Not identified")
-        + "\n\nSELL-SIDE LIQUIDITY:\n"
-        + (", ".join(f"{x:.2f}" for x in lower) or "Not identified")
-    )
+    last_high = highs[-1][1]
+    last_low = lows[-1][1]
+    if price > last_high:
+        result["bos"] = ("Bullish BOS", last_high)
+        if result["trend"] == "BEARISH":
+            result["choch"] = ("Bullish CHoCH", last_high)
+    elif price < last_low:
+        result["bos"] = ("Bearish BOS", last_low)
+        if result["trend"] == "BULLISH":
+            result["choch"] = ("Bearish CHoCH", last_low)
+    return result
 
 
-# ---------- EMPLOYEE 4: ORDER BLOCKS ----------
+def detect_zones(df, max_zones=3):
+    """Rule-based OB/FVG candidates; not institutional order-flow data."""
+    d = df.tail(180).reset_index()
+    zones = []
+    atr_series = add_indicators(df)["ATR"].tail(180).to_numpy()
 
-def find_order_blocks(df):
-    blocks = []
-
-    if df is None or len(df) < 30:
-        return blocks
-
-    for i in range(5, len(df)-1):
-
-        candle = df.iloc[i]
-        future = df.iloc[i+1]
-
-        body = abs(candle["Close"] - candle["Open"])
-
-        if body == 0:
+    # Three-candle FVGs
+    for i in range(2, len(d)):
+        atr_v = atr_series[i] if i < len(atr_series) else np.nan
+        if not np.isfinite(atr_v) or atr_v <= 0:
             continue
+        if float(d.loc[i, "Low"]) - float(d.loc[i-2, "High"]) > 0.18 * atr_v:
+            lo, hi = float(d.loc[i-2, "High"]), float(d.loc[i, "Low"])
+            later = d.loc[i+1:]
+            if later.empty or not (later["Low"] <= lo).any():
+                zones.append({"kind": "FVG", "side": "BULLISH", "low": lo, "high": hi, "index": i})
+        if float(d.loc[i-2, "Low"]) - float(d.loc[i, "High"]) > 0.18 * atr_v:
+            lo, hi = float(d.loc[i, "High"]), float(d.loc[i-2, "Low"])
+            later = d.loc[i+1:]
+            if later.empty or not (later["High"] >= hi).any():
+                zones.append({"kind": "FVG", "side": "BEARISH", "low": lo, "high": hi, "index": i})
 
-        # Candidate bullish OB:
-        # Last bearish candle before bullish displacement
+    # Simple displacement-based OB candidates
+    for i in range(15, len(d)-1):
+        av = atr_series[i] if i < len(atr_series) else np.nan
+        if not np.isfinite(av) or av <= 0:
+            continue
+        o, c = float(d.loc[i, "Open"]), float(d.loc[i, "Close"])
+        no, nc = float(d.loc[i+1, "Open"]), float(d.loc[i+1, "Close"])
+        nh, nl = float(d.loc[i+1, "High"]), float(d.loc[i+1, "Low"])
+        if c < o and nc > no and (nc-no) > 1.0*av and nc > float(d.loc[i, "High"]):
+            lo, hi = float(d.loc[i, "Low"]), o
+            if not (d.loc[i+2:, "Close"] < lo).any():
+                zones.append({"kind": "OB", "side": "BULLISH", "low": lo, "high": hi, "index": i})
+        elif c > o and nc < no and (no-nc) > 1.0*av and nc < float(d.loc[i, "Low"]):
+            lo, hi = o, float(d.loc[i, "High"])
+            if not (d.loc[i+2:, "Close"] > hi).any():
+                zones.append({"kind": "OB", "side": "BEARISH", "low": lo, "high": hi, "index": i})
 
-        if candle["Close"] < candle["Open"]:
-
-            move = future["Close"] - candle["High"]
-
-            if move > body * 1.5:
-                blocks.append({
-                    "type": "BULLISH",
-                    "low": float(candle["Low"]),
-                    "high": float(candle["Open"])
-                })
-
-        # Candidate bearish OB:
-        # Last bullish candle before bearish displacement
-
-        if candle["Close"] > candle["Open"]:
-
-            move = candle["Low"] - future["Close"]
-
-            if move > body * 1.5:
-                blocks.append({
-                    "type": "BEARISH",
-                    "low": float(candle["Open"]),
-                    "high": float(candle["High"])
-                })
-
-    return blocks[-6:]
-
-
-def order_block_analysis():
-    df = get_data("1h", "30d")
-
-    if df is None:
-        return "OB data unavailable"
-
-    blocks = find_order_blocks(df)
-
-    if not blocks:
-        return "No candidate OB identified."
-
-    msg = ""
-
-    for b in blocks:
-        msg += (
-            f"\n{b['type']} OB CANDIDATE\n"
-            f"Zone: {b['low']:.2f} - {b['high']:.2f}\n"
-        )
-
-    return msg
+    price = float(df["Close"].iloc[-1])
+    valid = [z for z in zones if (z["side"] == "BULLISH" and z["low"] < price)
+             or (z["side"] == "BEARISH" and z["high"] > price)]
+    valid.sort(key=lambda z: abs(price - (z["low"] + z["high"]) / 2))
+    return valid[:max_zones*2]
 
 
-# ---------- EMPLOYEE 4: FAIR VALUE GAP ----------
+def analyse_market(df):
+    d = add_indicators(df)
+    price = float(d["Close"].iloc[-1])
+    atr_v = float(d["ATR"].iloc[-1]) if pd.notna(d["ATR"].iloc[-1]) else price*0.002
+    rsi = float(d["RSI"].iloc[-1]) if pd.notna(d["RSI"].iloc[-1]) else 50.0
+    structure = detect_structure(d)
 
-def find_fvg(df):
-    results = []
-
-    if df is None or len(df) < 3:
-        return results
-
-    for i in range(2, len(df)):
-
-        first = df.iloc[i-2]
-        third = df.iloc[i]
-
-        # Bullish FVG
-        if first["High"] < third["Low"]:
-            results.append({
-                "type": "BULLISH",
-                "low": float(first["High"]),
-                "high": float(third["Low"])
-            })
-
-        # Bearish FVG
-        elif first["Low"] > third["High"]:
-            results.append({
-                "type": "BEARISH",
-                "low": float(third["High"]),
-                "high": float(first["Low"])
-            })
-
-    return results[-5:]
-
-
-def fvg_analysis():
-    df = get_data("1h", "30d")
-
-    if df is None:
-        return "FVG data unavailable"
-
-    gaps = find_fvg(df)
-
-    if not gaps:
-        return "No FVG identified."
-
-    msg = ""
-
-    for gap in gaps:
-        msg += (
-            f"\n{gap['type']} FVG\n"
-            f"Zone: {gap['low']:.2f} - {gap['high']:.2f}\n"
-        )
-
-    return msg
-
-
-# ---------- EMPLOYEE 5: ANALYSIS ----------
-
-def technical_analysis():
-    price = get_price()
-    bias = get_bias()
-
-    if price is None:
-        return "Market data unavailable."
-
-    msg = (
-        "EMPLOYEE 5 - TECHNICAL ANALYSIS\n\n"
-        f"Current Price: {price:.2f}\n"
-        f"Market Bias: {bias}\n\n"
-        "ORDER BLOCKS:\n"
-        f"{order_block_analysis()}\n"
-        "FAIR VALUE GAPS:\n"
-        f"{fvg_analysis()}\n"
-        "LIQUIDITY:\n"
-        f"{liquidity_analysis()}\n\n"
-        "Note: Zones are candidates, not confirmed institutional orders."
-    )
-
-    return msg
-
-
-# ---------- EMPLOYEE 6: MANAGER ----------
-
-def final_analysis():
-    price = get_price()
-    bias = get_bias()
-    news_direction, headlines = news_analysis()
-
-    if price is None:
-        return "Market price unavailable. Analysis stopped."
-
-    msg = (
-        "👑 MANAGER FINAL REPORT\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"💰 GOLD RATE: {price:.2f}\n\n"
-        f"📰 NEWS SENTIMENT: {news_direction}\n"
-        f"📊 MARKET BIAS: {bias}\n\n"
-        "💧 LIQUIDITY:\n"
-        f"{liquidity_analysis()}\n\n"
-        "🧱 ORDER BLOCKS:\n"
-        f"{order_block_analysis()}\n\n"
-        "⚡ FAIR VALUE GAPS:\n"
-        f"{fvg_analysis()}\n\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "FINAL ASSESSMENT:\n"
-    )
-
-    if "BULLISH" in bias:
-        msg += "Bullish market conditions detected.\n"
-    elif "BEARISH" in bias:
-        msg += "Bearish market conditions detected.\n"
+    score, reasons = 0, []
+    if price > float(d["EMA20"].iloc[-1]):
+        score += 1; reasons.append("Price EMA20 se upar")
     else:
-        msg += "No clear directional bias detected.\n"
+        score -= 1; reasons.append("Price EMA20 se neeche")
+    if float(d["EMA20"].iloc[-1]) > float(d["EMA50"].iloc[-1]):
+        score += 1; reasons.append("EMA20, EMA50 se upar")
+    else:
+        score -= 1; reasons.append("EMA20, EMA50 se neeche")
+    if price > float(d["EMA200"].iloc[-1]):
+        score += 1; reasons.append("Price EMA200 se upar")
+    else:
+        score -= 1; reasons.append("Price EMA200 se neeche")
+    if structure["trend"] == "BULLISH":
+        score += 1; reasons.append("Swing structure bullish")
+    elif structure["trend"] == "BEARISH":
+        score -= 1; reasons.append("Swing structure bearish")
 
-    if news_direction == "NEUTRAL / UNCLEAR":
-        msg += "News sentiment is inconclusive.\n"
+    if score >= 3:
+        bias = "BULLISH"
+    elif score >= 1:
+        bias = "MILD BULLISH"
+    elif score <= -3:
+        bias = "BEARISH"
+    elif score <= -1:
+        bias = "MILD BEARISH"
+    else:
+        bias = "SIDEWAYS / UNCLEAR"
 
-    msg += (
-        "\n⚠️ No automatic BUY/SELL instruction.\n"
-        "⚠️ News keyword sentiment is not verified fundamental analysis.\n"
-        "⚠️ Validate all zones using the chart and candle data.\n"
-        "⚠️ Data may be delayed or incomplete."
+    highs, lows = pivot_points(d.tail(180), 3, 3)
+    tolerance = max(atr_v*0.12, price*0.00035)
+    resistance = [x for x in cluster_prices([v for _, v in highs], tolerance) if x["price"] > price]
+    support = [x for x in cluster_prices([v for _, v in lows], tolerance) if x["price"] < price]
+    resistance.sort(key=lambda x: x["price"])
+    support.sort(key=lambda x: -x["price"])
+
+    zones = detect_zones(d)
+    return {
+        "df": d, "price": price, "atr": atr_v, "rsi": rsi, "bias": bias,
+        "reasons": reasons, "structure": structure,
+        "support": support[:3], "resistance": resistance[:3], "zones": zones,
+    }
+
+
+# ---------------- SCENARIOS / RISK ----------------
+
+def make_scenarios(a):
+    """Illustrative conditional paths, not a prediction or signal."""
+    p, av = a["price"], a["atr"]
+    bias = a["bias"]
+    supports, resistances = a["support"], a["resistance"]
+    near_support = supports[0]["price"] if supports else p - 1.0*av
+    near_resistance = resistances[0]["price"] if resistances else p + 1.0*av
+
+    if "BULLISH" in bias and bias != "SIDEWAYS / UNCLEAR":
+        primary = {
+            "name": "Bullish conditional path",
+            "points": [(p, "Now"), (max(p-0.35*av, near_support), "Possible pullback"),
+                       (p+0.35*av, "Reclaim area"), (near_resistance, "Resistance / target area")],
+            "condition": "Pullback ke baad support hold ho aur bullish candle confirmation mile.",
+            "invalid": p-1.0*av,
+        }
+        alternate = {
+            "name": "Bearish alternate path",
+            "points": [(p, "Now"), (p-0.45*av, "Weakness"), (near_support, "Support test")],
+            "condition": "H1 candle support ke neeche close kare to bullish idea kamzor.",
+            "invalid": near_support-0.25*av,
+        }
+    elif "BEARISH" in bias:
+        primary = {
+            "name": "Bearish conditional path",
+            "points": [(p, "Now"), (min(p+0.35*av, near_resistance), "Possible pullback"),
+                       (p-0.35*av, "Weakness"), (near_support, "Support / target area")],
+            "condition": "Resistance reject ho aur bearish candle confirmation mile.",
+            "invalid": p+1.0*av,
+        }
+        alternate = {
+            "name": "Bullish alternate path",
+            "points": [(p, "Now"), (p+0.45*av, "Strength"), (near_resistance, "Resistance test")],
+            "condition": "H1 candle resistance ke upar close kare to bearish idea kamzor.",
+            "invalid": near_resistance+0.25*av,
+        }
+    else:
+        primary = {
+            "name": "Range scenario",
+            "points": [(p, "Now"), (near_resistance, "Range high"), (p, "Mid-range"),
+                       (near_support, "Range low")],
+            "condition": "Range ke andar confirmation ke baghair direction clear nahi.",
+            "invalid": None,
+        }
+        alternate = {
+            "name": "Breakout watch",
+            "points": [(p, "Now"), (near_resistance, "Upside break watch"),
+                       (near_resistance+0.6*av, "Possible extension")],
+            "condition": "H1 close range ke bahar aur retest confirmation zaroori.",
+            "invalid": near_resistance,
+        }
+    return primary, alternate
+
+
+def make_entry_plan(a):
+    p, av = a["price"], a["atr"]
+    direction = 1 if "BULLISH" in a["bias"] else -1 if "BEARISH" in a["bias"] else 0
+    if direction == 0:
+        return None
+    matching = [z for z in a["zones"] if z["side"] == ("BULLISH" if direction > 0 else "BEARISH")]
+    if not matching:
+        return None
+    z = min(matching, key=lambda x: abs(p-(x["low"]+x["high"])/2))
+    entry = (z["low"]+z["high"])/2
+    stop = z["low"]-0.35*av if direction > 0 else z["high"]+0.35*av
+    risk = abs(entry-stop)
+    if risk <= 0:
+        return None
+    candidates = a["resistance"] if direction > 0 else a["support"]
+    targets = [x["price"] for x in candidates if (x["price"]-entry)*direction > risk*0.5]
+    if not targets:
+        targets = [entry + direction*2*risk]
+    targets = sorted(targets, reverse=direction < 0)[:3]
+    return {"side": "BUY scenario" if direction > 0 else "SELL scenario",
+            "zone": z, "entry": entry, "stop": stop, "risk": risk, "targets": targets}
+
+
+# ---------------- TEXT REPORTS ----------------
+
+DISCLAIMER = (
+    "⚠️ Taleemi technical analysis only — trading advice nahi.\n"
+    "Price paths conditional scenarios hain, guarantee nahi.\n"
+    "Liquidity levels chart-based estimates hain; actual pending/stop orders nahi."
+)
+
+
+def levels_text(items):
+    if not items:
+        return "  Koi qareebi level identify nahi hua."
+    return "\n".join(f"  • {x['price']:.2f} (touches: {x['touches']})" for x in items)
+
+
+def zones_text(zones):
+    if not zones:
+        return "  Koi qareebi valid OB/FVG candidate nahi mila."
+    return "\n".join(
+        f"  • {z['side']} {z['kind']}: {z['low']:.2f} – {z['high']:.2f}"
+        for z in zones
     )
 
-    return msg
+
+def report(a, include_plan=True):
+    s = a["structure"]
+    primary, alternate = make_scenarios(a)
+    plan = make_entry_plan(a)
+    lines = [
+        "🥇 XAUUSD GOLD ANALYSIS BOT V4.0",
+        f"Price: {a['price']:.2f} USD",
+        f"Timeframe: H1 | Last candle: {time_text(a['df'].index[-1])}",
+        f"RSI(14): {a['rsi']:.1f} | ATR(14): {a['atr']:.2f}",
+        f"Market Bias: {a['bias']}",
+        "",
+        "📌 Bias ki wajah:",
+        *[f"  • {r}" for r in a["reasons"]],
+        f"Market structure: {s['trend']}",
+        f"BOS: {s['bos'][0] + ' @ ' + format(s['bos'][1], '.2f') if s['bos'] else 'No confirmed break'}",
+        f"CHoCH: {s['choch'][0] + ' @ ' + format(s['choch'][1], '.2f') if s['choch'] else 'No confirmed CHoCH'}",
+        "",
+        "💧 Support / possible sell-side liquidity:",
+        levels_text(a["support"]),
+        "💧 Resistance / possible buy-side liquidity:",
+        levels_text(a["resistance"]),
+        "",
+        "🧱 OB / FVG candidates:",
+        zones_text(a["zones"]),
+        "",
+        "🧭 Possible price path — PRIMARY:",
+        primary["name"],
+        " → ".join(f"{label}: {price:.2f}" for price, label in primary["points"]),
+        "Condition: " + primary["condition"],
+        "Invalidation reference: " + (f"{primary['invalid']:.2f}" if primary["invalid"] else "Range ke bahar close"),
+        "",
+        "↔️ Alternate scenario:",
+        " → ".join(f"{label}: {price:.2f}" for price, label in alternate["points"]),
+        "Condition: " + alternate["condition"],
+    ]
+    if include_plan:
+        lines += ["", "🎯 Conditional zone plan (automatic signal nahi):"]
+        if plan:
+            lines += [
+                f"Side: {plan['side']}",
+                f"Zone: {plan['zone']['low']:.2f} – {plan['zone']['high']:.2f}",
+                f"Reference entry (zone midpoint): {plan['entry']:.2f}",
+                f"Invalidation / SL reference: {plan['stop']:.2f}",
+                f"Risk distance: {plan['risk']:.2f}",
+            ]
+            for i, target in enumerate(plan["targets"], 1):
+                rr = abs(target-plan["entry"])/plan["risk"]
+                lines.append(f"TP{i}: {target:.2f} | Approx R:R 1:{rr:.2f}")
+            lines.append("Entry se pehle lower timeframe confirmation aur spread check karein.")
+        else:
+            lines.append("Bias/zone alignment abhi clear nahi; WAIT scenario.")
+    lines += ["", data_age_note(a["df"]), DISCLAIMER]
+    return "\n".join(x for x in lines if x is not None)
 
 
-# ---------- TELEGRAM COMMANDS ----------
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🥇 GOLD ANALYSIS BOT V2.0\n\n"
-        "/news - News Analysis\n"
-        "/bias - Daily Market Bias\n"
-        "/liquidity - Liquidity Levels\n"
-        "/ob - Order Blocks\n"
-        "/fvg - Fair Value Gaps\n"
-        "/entry - Technical Analysis\n"
-        "/final - Manager Report"
-    )
-
-
-async def news(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    direction, headlines = news_analysis()
-
-    msg = f"📰 NEWS REPORT\n\nSentiment: {direction}\n\n"
-
-    for i, h in enumerate(headlines, 1):
-        msg += f"{i}. {h}\n\n"
-
-    await update.message.reply_text(
-        msg if headlines else "News unavailable."
-    )
+def short_report(a, heading):
+    if heading == "price":
+        return f"XAUUSD Spot reference: {a['price']:.2f} USD\nLast H1 candle: {time_text(a['df'].index[-1])}\n{data_age_note(a['df'])}"
+    if heading == "bias":
+        return f"Bias: {a['bias']}\nStructure: {a['structure']['trend']}\nRSI: {a['rsi']:.1f}\n" + "\n".join("• "+x for x in a["reasons"])
+    if heading == "liquidity":
+        return "Possible support / sell-side proxy:\n"+levels_text(a["support"])+"\n\nPossible resistance / buy-side proxy:\n"+levels_text(a["resistance"])+"\n\nActual order book liquidity is not available from this data source."
+    if heading == "ob":
+        return "OB / FVG candidates:\n"+zones_text([z for z in a["zones"] if z["kind"] == "OB"])
+    if heading == "fvg":
+        return "FVG candidates:\n"+zones_text([z for z in a["zones"] if z["kind"] == "FVG"])
+    if heading == "entry":
+        p = make_entry_plan(a)
+        if not p:
+            return "Abhi aligned conditional entry zone nahi mili. WAIT.\n"+DISCLAIMER
+        return (f"{p['side']}\nZone: {p['zone']['low']:.2f} – {p['zone']['high']:.2f}\n"
+                f"Reference entry: {p['entry']:.2f}\nSL reference: {p['stop']:.2f}\n"
+                + "\n".join(f"TP{i}: {v:.2f}" for i, v in enumerate(p["targets"],1))
+                + "\nConfirmation zaroori hai.\n"+DISCLAIMER)
+    return report(a)
 
 
-async def bias(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"📊 MARKET BIAS\n\n{get_bias()}"
-    )
+# ---------------- CHART ----------------
+
+def build_chart(a, bars=110):
+    d = a["df"].tail(bars)
+    n = len(d)
+    x = np.arange(n)
+    o, h, l, c = [d[k].to_numpy() for k in ["Open", "High", "Low", "Close"]]
+    p, av = a["price"], a["atr"]
+    primary, alternate = make_scenarios(a)
+    plan = make_entry_plan(a)
+
+    fig = Figure(figsize=(15, 9), dpi=150, facecolor="#0b1020")
+    ax = fig.add_subplot(111)
+    ax.set_facecolor("#111827")
+    ax.tick_params(colors="#e5e7eb", labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color("#475569")
+    ax.grid(True, color="#334155", alpha=0.45, linewidth=0.7)
+
+    y_min, y_max = float(np.min(l)), float(np.max(h))
+    projection_values = [v for v, _ in primary["points"]+alternate["points"]]
+    if plan:
+        projection_values += [plan["entry"], plan["stop"]] + plan["targets"]
+    y_min = min(y_min, min(projection_values))
+    y_max = max(y_max, max(projection_values))
+    pad = max((y_max-y_min)*0.10, av*0.5)
+    y_min, y_max = y_min-pad, y_max+pad
+
+    # zones
+    for z in a["zones"]:
+        color = "#16a34a" if z["side"] == "BULLISH" else "#ef4444"
+        start = max(0, n-35)
+        ax.add_patch(Rectangle((start, z["low"]), n+35-start, z["high"]-z["low"],
+                               facecolor=color, edgecolor=color, alpha=0.18,
+                               linestyle="--" if z["kind"] == "FVG" else "-",
+                               linewidth=1.4, zorder=1))
+        ax.text(n+1, (z["low"]+z["high"])/2,
+                f"{z['side']} {z['kind']} {z['low']:.1f}-{z['high']:.1f}",
+                color=color, fontsize=7.5, va="center", zorder=7)
+
+    # candlesticks
+    up = c >= o
+    for i in range(n):
+        color = "#22c55e" if up[i] else "#ef4444"
+        ax.vlines(i, l[i], h[i], color=color, linewidth=0.9, zorder=3)
+        bottom = min(o[i], c[i])
+        height = max(abs(c[i]-o[i]), av*0.008)
+        ax.add_patch(Rectangle((i-0.31, bottom), 0.62, height,
+                               facecolor=color, edgecolor=color, linewidth=0.6, zorder=4))
+
+    # current price and support/resistance
+    ax.axhline(p, color="white", linestyle=":", linewidth=1.2, zorder=5)
+    ax.text(0.5, p, f" NOW {p:.2f} ", color="#111827", fontsize=8, va="bottom",
+            bbox=dict(facecolor="white", edgecolor="none", pad=2), zorder=8)
+    for label, levels, color in [
+        ("Support proxy", a["support"], "#38bdf8"),
+        ("Resistance proxy", a["resistance"], "#f59e0b")
+    ]:
+        for lv in levels:
+            if y_min <= lv["price"] <= y_max:
+                ax.axhline(lv["price"], color=color, linestyle=":", alpha=0.8, linewidth=0.9)
+                ax.text(0.5, lv["price"], f" {label} {lv['price']:.2f} ",
+                        color=color, fontsize=7, va="bottom")
+
+    # projection path: dashed line + arrows; separate alternate dashed path
+    def draw_path(path, color, linestyle, label, y_offset=0):
+        pts = path["points"]
+        xs = [n+2+i*8 for i in range(len(pts))]
+        ys = [v for v, _ in pts]
+        ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.2,
+                marker="o", markersize=4, label=label, zorder=9)
+        for j, (xx, yy) in enumerate(zip(xs, ys)):
+            ax.annotate(pts[j][1], (xx, yy), xytext=(4, 7 if j%2==0 else -13),
+                        textcoords="offset points", color=color, fontsize=7, zorder=10)
+        for j in range(len(xs)-1):
+            ax.annotate("", xy=(xs[j+1], ys[j+1]), xytext=(xs[j], ys[j]),
+                        arrowprops=dict(arrowstyle="->", color=color, lw=1.4,
+                                        linestyle=linestyle), zorder=9)
+
+    draw_path(primary, "#f8fafc", "--", "Primary possible path")
+    draw_path(alternate, "#a78bfa", ":", "Alternate scenario")
+
+    if plan:
+        for val, color, label in [
+            (plan["entry"], "#22c55e", "Entry reference"),
+            (plan["stop"], "#ef4444", "SL / invalidation"),
+        ]:
+            ax.axhline(val, color=color, linewidth=1.5, linestyle="-", zorder=6)
+            ax.text(n+2, val, f"{label} {val:.2f}", color=color, fontsize=8, va="center")
+        for i, val in enumerate(plan["targets"], 1):
+            ax.axhline(val, color="#60a5fa", linewidth=1.3, linestyle="--", zorder=6)
+            ax.text(n+2, val, f"TP{i} {val:.2f}", color="#60a5fa", fontsize=8, va="center")
+
+    ticks = np.unique(np.linspace(0, n-1, 8).astype(int))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([time_text(d.index[i]) for i in ticks], rotation=15, ha="right", fontsize=7)
+    ax.set_xlim(-1, n+38)
+    ax.set_ylim(y_min, y_max)
+    ax.set_title(f"XAUUSD Spot Gold | H1 | {a['bias']} | Price {p:.2f}",
+                 color="white", fontsize=13, fontweight="bold")
+    ax.set_xlabel("Time (Pakistan) — right side is illustrative scenario, not future market data",
+                  color="#cbd5e1")
+    ax.set_ylabel("Price (USD/oz)", color="#cbd5e1")
+
+    legend = [
+        Line2D([0],[0], color="#f8fafc", linestyle="--", label="Primary possible path"),
+        Line2D([0],[0], color="#a78bfa", linestyle=":", label="Alternate scenario"),
+        Line2D([0],[0], color="#38bdf8", linestyle=":", label="Support proxy"),
+        Line2D([0],[0], color="#f59e0b", linestyle=":", label="Resistance proxy"),
+    ]
+    ax.legend(handles=legend, loc="upper left", facecolor="#111827",
+              edgecolor="#475569", labelcolor="white", fontsize=8)
+    fig.text(0.5, 0.015,
+             "Educational only | Paths are conditional scenarios, not predictions | XAUS market data may be delayed",
+             ha="center", color="#cbd5e1", fontsize=8)
+    fig.subplots_adjust(bottom=0.18, right=0.84, top=0.91)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor())
+    buf.seek(0)
+    return buf
 
 
-async def liquidity(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"💧 LIQUIDITY REPORT\n\n{liquidity_analysis()}"
-    )
+# ---------------- TELEGRAM HANDLERS ----------------
+
+HELP = (
+    "🥇 XAUUSD GOLD ANALYSIS BOT V4.0\n\n"
+    "/final — Complete analysis + chart\n"
+    "/chart — Chart with possible price paths\n"
+    "/price — Current data price\n"
+    "/bias — Market bias\n"
+    "/liquidity — Support/resistance proxies\n"
+    "/ob — Order Block candidates\n"
+    "/fvg — Fair Value Gap candidates\n"
+    "/entry — Conditional zone plan\n"
+    "/help — Commands\n\n"
+    "Symbol: XAU/USD spot reference (XAUS chart data)\n"
+    + DISCLAIMER
+)
 
 
-async def ob(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"🧱 ORDER BLOCK REPORT\n\n{order_block_analysis()}"
-    )
+async def get_analysis():
+    df = await asyncio.to_thread(download_data)
+    if df is None:
+        return None
+    return await asyncio.to_thread(analyse_market, df)
 
 
-async def fvg(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"⚡ FVG REPORT\n\n{fvg_analysis()}"
-    )
+async def safe_text(update, text):
+    msg = update.effective_message
+    if msg:
+        for start in range(0, len(text), TELEGRAM_LIMIT):
+            await msg.reply_text(text[start:start+TELEGRAM_LIMIT])
 
 
-async def entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(technical_analysis())
+async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await safe_text(update, HELP)
 
 
-async def final(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(final_analysis())
+async def report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+    try:
+        await msg.chat.send_action(ChatAction.TYPING)
+    except Exception:
+        pass
+    a = await get_analysis()
+    if a is None:
+        await safe_text(update, "XAUUSD data abhi nahi mil raha. Kuch dair baad /final dobara try karein.")
+        return
+    cmd = update.effective_message.text.split()[0].replace("/", "").lower()
+    if cmd == "final":
+        text = report(a)
+    else:
+        text = short_report(a, cmd)
+    await safe_text(update, text)
 
 
-# ---------- BOT START ----------
+async def chart_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+    try:
+        await msg.chat.send_action(ChatAction.UPLOAD_PHOTO)
+        a = await get_analysis()
+        if a is None:
+            await msg.reply_text("XAUUSD data abhi nahi mil raha. Baad mein try karein.")
+            return
+        photo = await asyncio.to_thread(build_chart, a)
+        await msg.reply_photo(
+            photo=photo,
+            caption=("XAUUSD H1 — possible primary + alternate paths.\n"
+                     "Dashed paths sirf conditional scenarios hain; actual future candles nahi.\n"
+                     "Liquidity = support/resistance proxy, actual order book data nahi.")
+        )
+    except Exception:
+        log.exception("Chart command failed")
+        await msg.reply_text("Chart banane mein masla aaya. Logs check karein aur dobara try karein.")
 
-if __name__ == "__main__":
 
-    token = (
-        os.getenv("BOT_TOKEN")
-        or os.getenv("TELEGRAM_BOT_TOKEN")
-    )
+async def error_handler(update, context):
+    log.error("Telegram update error: %s", context.error)
 
+
+def main():
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
-        raise ValueError("BOT_TOKEN environment variable missing.")
+        raise RuntimeError("BOT_TOKEN environment variable set nahi hai.")
 
     app = ApplicationBuilder().token(token).build()
+    app.add_handler(CommandHandler(["start", "help"], start_handler))
+    app.add_handler(CommandHandler("chart", chart_handler))
+    for name in ["final", "price", "bias", "liquidity", "ob", "fvg", "entry"]:
+        app.add_handler(CommandHandler(name, report_handler))
+    app.add_error_handler(error_handler)
 
-    commands = [
-        ("start", start),
-        ("news", news),
-        ("bias", bias),
-        ("liquidity", liquidity),
-        ("ob", ob),
-        ("fvg", fvg),
-        ("entry", entry),
-        ("final", final),
-    ]
+    log.info("XAUUSD Gold Analysis Bot V4.0 starting")
+    app.run_polling(drop_pending_updates=True)
 
-    for command, handler in commands:
-        app.add_handler(CommandHandler(command, handler))
 
-    print("Gold Analysis Bot V2.0 Started!")
-
-    app.run_polling()
+if __name__ == "__main__":
+    main()
