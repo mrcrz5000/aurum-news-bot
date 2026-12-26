@@ -1,5 +1,5 @@
 """
-GOLD ANALYSIS BOT V5.1
+GOLD ANALYSIS BOT V6.0
 Educational XAUUSD (spot gold) analysis bot.
 Data source: XAUS XAU/USD chart API (no API key required).
 Market data may be delayed/incomplete. Liquidity levels are
@@ -35,7 +35,7 @@ CACHE_SECONDS = 90
 TELEGRAM_LIMIT = 3900
 MIN_RR = 1.5
 MAX_ZONE_ATR = 2.0
-CHART_ZONE_ATR = 3.0    # is se door wala zone chart par nahi dikhega
+CHART_ZONE_ATR = 2.2    # is se door wala zone chart par nahi dikhega
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -63,7 +63,7 @@ def download_data(force=False):
     request = urllib.request.Request(
         f"{DATA_URL}?{params}",
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/5.1)",
+            "User-Agent": "Mozilla/5.0 (compatible; GoldAnalysisBot/6.0)",
             "Accept": "application/json",
         },
     )
@@ -175,6 +175,13 @@ def cluster_prices(values, tolerance):
         else:
             clusters.append({"price": value, "values": [value]})
     return [{"price": x["price"], "touches": len(x["values"])} for x in clusters]
+
+def strength_text(touches):
+    if touches >= 3:
+        return "mazboot"
+    if touches == 2:
+        return "darmiyana"
+    return "kamzor"
 
 def detect_structure(df):
     tail = df.tail(180)
@@ -301,46 +308,49 @@ def make_scenarios(a):
     p, av, bias = a["price"], a["atr"], a["bias"]
     near_support = a["support"][0]["price"] if a["support"] else p - av
     near_resistance = a["resistance"][0]["price"] if a["resistance"] else p + av
+    # Target resistance se aagay nahi, aur boht door bhi nahi
+    target_up = min(near_resistance, p + 1.2 * av)
+    target_down = max(near_support, p - 1.2 * av)
     if "BULLISH" in bias:
         primary = {
             "name": "Bullish conditional path",
-            "points": [(p, "Now"), (max(p - 0.35 * av, near_support), "Possible pullback"),
-                       (p + 0.35 * av, "Reclaim area"), (near_resistance, "Resistance / target")],
+            "points": [(p, "Now"), (max(p - 0.35 * av, near_support), "Pullback"),
+                       (p + 0.35 * av, "Reclaim"), (target_up, "Target")],
             "condition": "Pullback ke baad support hold ho aur bullish candle confirmation mile.",
             "invalid": p - av,
         }
         alternate = {
             "name": "Bearish alternate path",
-            "points": [(p, "Now"), (p - 0.45 * av, "Weakness"), (near_support, "Support test")],
+            "points": [(p, "Now"), (p - 0.45 * av, "Weakness"), (target_down, "Support")],
             "condition": "H1 candle support ke neeche close kare to bullish idea kamzor.",
             "invalid": near_support - 0.25 * av,
         }
     elif "BEARISH" in bias:
         primary = {
             "name": "Bearish conditional path",
-            "points": [(p, "Now"), (min(p + 0.35 * av, near_resistance), "Possible pullback"),
-                       (p - 0.35 * av, "Weakness"), (near_support, "Support / target")],
+            "points": [(p, "Now"), (min(p + 0.35 * av, near_resistance), "Pullback"),
+                       (p - 0.35 * av, "Weakness"), (target_down, "Target")],
             "condition": "Resistance reject ho aur bearish candle confirmation mile.",
             "invalid": p + av,
         }
         alternate = {
             "name": "Bullish alternate path",
-            "points": [(p, "Now"), (p + 0.45 * av, "Strength"), (near_resistance, "Resistance test")],
+            "points": [(p, "Now"), (p + 0.45 * av, "Strength"), (target_up, "Resistance")],
             "condition": "H1 candle resistance ke upar close kare to bearish idea kamzor.",
             "invalid": near_resistance + 0.25 * av,
         }
     else:
         primary = {
             "name": "Range scenario",
-            "points": [(p, "Now"), (near_resistance, "Range high"),
-                       (p, "Mid-range"), (near_support, "Range low")],
+            "points": [(p, "Now"), (target_up, "Range high"),
+                       (p, "Mid"), (target_down, "Range low")],
             "condition": "Range ke andar confirmation ke baghair direction clear nahi.",
             "invalid": None,
         }
         alternate = {
             "name": "Breakout watch",
-            "points": [(p, "Now"), (near_resistance, "Upside break watch"),
-                       (near_resistance + 0.6 * av, "Possible extension")],
+            "points": [(p, "Now"), (target_up, "Break watch"),
+                       (target_up + 0.6 * av, "Extension")],
             "condition": "H1 close range ke bahar aur retest confirmation zaroori.",
             "invalid": near_resistance,
         }
@@ -382,7 +392,10 @@ DISCLAIMER = (
 def levels_text(items):
     if not items:
         return " Koi qareebi level identify nahi hua."
-    return "\n".join(f" • {x['price']:.2f} (touches: {x['touches']})" for x in items)
+    return "\n".join(
+        f" • {x['price']:.2f} (touches: {x['touches']}, {strength_text(x['touches'])})"
+        for x in items
+    )
 
 def zones_text(zones):
     if not zones:
@@ -394,7 +407,7 @@ def report(a):
     primary, alternate = make_scenarios(a)
     plan = make_entry_plan(a)
     lines = [
-        "🥇 XAUUSD GOLD ANALYSIS BOT V5.1",
+        "🥇 XAUUSD GOLD ANALYSIS BOT V6.0",
         f"Price: {a['price']:.2f} USD",
         f"Timeframe: H1 | Last candle: {time_text(a['df'].index[-1])}",
         f"RSI(14): {a['rsi']:.1f} | ATR(14): {a['atr']:.2f}",
@@ -507,6 +520,16 @@ def build_chart(a, bars=90):
     y_min, y_max = y_min - pad, y_max + pad
     label_gap = (y_max - y_min) * 0.04
 
+    # Weekend / market band walay gap par nishaan
+    times = d.index
+    for i in range(1, n):
+        gap_hours = (times[i] - times[i - 1]).total_seconds() / 3600
+        if gap_hours > 6:
+            ax.axvspan(i - 0.5, i + 0.5, facecolor="#334155", alpha=0.35, zorder=0)
+            ax.text(i, y_max - label_gap * 0.5, "WEEKEND\nmarket band",
+                    color="#cbd5e1", fontsize=7.5, ha="center", va="top",
+                    fontweight="bold", zorder=2)
+
     ax.axvspan(n, n + 42, facecolor="#1e293b", alpha=0.55, zorder=0)
     ax.axvline(n, color="#64748b", linestyle="--", linewidth=1)
     ax.text(n + 21, y_max - label_gap * 0.4, "SCENARIO AREA (future data nahi)",
@@ -538,52 +561,69 @@ def build_chart(a, bars=90):
                                facecolor=color, edgecolor=color, zorder=4))
 
     x = np.arange(n)
-    ax.plot(x, d["EMA20"].to_numpy(), color="#facc15", linewidth=1.2, zorder=5)
-    ax.plot(x, d["EMA50"].to_numpy(), color="#38bdf8", linewidth=1.2, zorder=5)
+    ax.plot(x, d["EMA20"].to_numpy(), color="#facc15", linewidth=1.3, zorder=5)
+    ax.plot(x, d["EMA50"].to_numpy(), color="#e879f9", linewidth=1.3, zorder=5)
 
-    ax.axhline(p, color="white", linestyle=":", linewidth=1.4, zorder=6)
-    ax.text(0.5, p, f" NOW {p:.2f} ", color="#111827", fontsize=9,
-            va="bottom", fontweight="bold",
-            bbox=dict(facecolor="white", edgecolor="none", pad=2), zorder=13)
-
+    # Liquidity levels; price ke boht qareeb wala NOW mein mila do
     liq_labels = []
+    near_price_note = ""
     for lv in a["support"]:
-        if y_min <= lv["price"] <= y_max:
-            ax.axhline(lv["price"], color="#38bdf8", linestyle=":", alpha=0.9, linewidth=1.1)
+        if not (y_min <= lv["price"] <= y_max):
+            continue
+        ax.axhline(lv["price"], color="#38bdf8", linestyle=":", alpha=0.9, linewidth=1.1)
+        if abs(lv["price"] - p) <= 0.2 * av:
+            near_price_note = f" | support {lv['price']:.2f} qareeb hai"
+        else:
             liq_labels.append([lv["price"],
-                               f"LIQUIDITY (support) {lv['price']:.2f}  x{lv['touches']}",
+                               f"LIQUIDITY support {lv['price']:.2f} ({strength_text(lv['touches'])})",
                                "#0369a1"])
     for lv in a["resistance"]:
-        if y_min <= lv["price"] <= y_max:
-            ax.axhline(lv["price"], color="#f59e0b", linestyle=":", alpha=0.9, linewidth=1.1)
+        if not (y_min <= lv["price"] <= y_max):
+            continue
+        ax.axhline(lv["price"], color="#f59e0b", linestyle=":", alpha=0.9, linewidth=1.1)
+        if abs(lv["price"] - p) <= 0.2 * av:
+            near_price_note = f" | resistance {lv['price']:.2f} qareeb hai"
+        else:
             liq_labels.append([lv["price"],
-                               f"LIQUIDITY (resistance) {lv['price']:.2f}  x{lv['touches']}",
+                               f"LIQUIDITY resistance {lv['price']:.2f} ({strength_text(lv['touches'])})",
                                "#b45309"])
     for y, text, color in spread_labels(liq_labels, label_gap):
         ax.text(0.5, y, f" {text} ", color="white", fontsize=8.5, va="center",
                 fontweight="bold", zorder=12,
                 bbox=dict(facecolor=color, edgecolor="none", alpha=0.9, pad=2.5))
 
-    def draw_path(path, color, linestyle, label_shift):
+    ax.axhline(p, color="white", linestyle=":", linewidth=1.4, zorder=6)
+    ax.text(0.5, p, f" NOW {p:.2f}{near_price_note} ", color="#111827", fontsize=9,
+            va="bottom", fontweight="bold",
+            bbox=dict(facecolor="white", edgecolor="none", pad=2), zorder=13)
+
+    def draw_path(path, color, linestyle, offsets, skip_first_label=False):
         pts = path["points"]
-        xs = [n + 3 + i * 7 for i in range(len(pts))]
+        xs = [n + 3 + i * 8 for i in range(len(pts))]
         ys = [v for v, _ in pts]
-        ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.4,
+        ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.6,
                 marker="o", markersize=5, zorder=10)
         for j in range(len(xs) - 1):
             ax.annotate("", xy=(xs[j + 1], ys[j + 1]), xytext=(xs[j], ys[j]),
-                        arrowprops=dict(arrowstyle="->", color=color, lw=1.6,
+                        arrowprops=dict(arrowstyle="->", color=color, lw=1.7,
                                         linestyle=linestyle), zorder=10)
-        offsets = [26, -40, 26, -40]
         for j, (xx, yy) in enumerate(zip(xs, ys)):
+            if skip_first_label and j == 0:
+                continue
             ax.annotate(f"{pts[j][1]}\n{yy:.1f}", (xx, yy),
-                        xytext=(0, offsets[j % 4] + label_shift),
-                        textcoords="offset points", color=color, fontsize=8,
+                        xytext=(0, offsets[j % len(offsets)]),
+                        textcoords="offset points", color=color, fontsize=8.5,
                         ha="center", fontweight="bold", zorder=11,
-                        bbox=dict(facecolor="#0b1020", edgecolor=color, alpha=0.85, pad=2))
+                        arrowprops=dict(arrowstyle="-", color=color, lw=0.8),
+                        bbox=dict(facecolor="#0b1020", edgecolor=color, alpha=0.9, pad=2))
 
-    draw_path(primary, "#f8fafc", "--", 0)
-    draw_path(alternate, "#c4b5fd", ":", -55)
+    # Primary ke naam upar, alternate ke naam neeche, lekin qareeb
+    draw_path(primary, "#f8fafc", "--", [30, 30, 30, 30])
+    draw_path(alternate, "#c4b5fd", ":", [-46, -46, -46], skip_first_label=True)
+    ax.text(n + 14, y_max - label_gap * 1.4, "Safed = primary path",
+            color="#f8fafc", fontsize=8.5, ha="center", fontweight="bold")
+    ax.text(n + 14, y_max - label_gap * 2.2, "Jamni = alternate path",
+            color="#c4b5fd", fontsize=8.5, ha="center", fontweight="bold")
 
     if plan:
         plan_labels = [[plan["entry"], f"ENTRY {plan['entry']:.2f}", "#15803d"],
@@ -621,7 +661,7 @@ def build_chart(a, bars=90):
         Line2D([0], [0], color="#16a34a", label="Bullish OB/FVG zone"),
         Line2D([0], [0], color="#ef4444", label="Bearish OB/FVG zone"),
         Line2D([0], [0], color="#facc15", label="EMA20"),
-        Line2D([0], [0], color="#38bdf8", label="EMA50"),
+        Line2D([0], [0], color="#e879f9", label="EMA50"),
     ]
     ax.legend(handles=legend, loc="upper left", facecolor="#111827",
               edgecolor="#475569", labelcolor="white", fontsize=8.5)
@@ -636,7 +676,7 @@ def build_chart(a, bars=90):
 
 # ---------------- TELEGRAM HANDLERS ----------------
 HELP = (
-    "🥇 XAUUSD GOLD ANALYSIS BOT V5.1\n\n"
+    "🥇 XAUUSD GOLD ANALYSIS BOT V6.0\n\n"
     "/final — Complete analysis + chart\n"
     "/chart — Chart with possible price paths\n"
     "/price — Current data price\n"
@@ -722,7 +762,7 @@ def main():
     for name in ["final", "price", "bias", "liquidity", "ob", "fvg", "entry", "status"]:
         app.add_handler(CommandHandler(name, report_handler))
     app.add_error_handler(error_handler)
-    log.info("XAUUSD Gold Analysis Bot V5.1 starting")
+    log.info("XAUUSD Gold Analysis Bot V6.0 starting")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
