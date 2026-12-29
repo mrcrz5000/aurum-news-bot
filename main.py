@@ -733,8 +733,8 @@ def build_chart(a, bars=90):
                         arrowprops=dict(arrowstyle="-", color=color, lw=0.8),
                         bbox=dict(facecolor="#0b1020", edgecolor=color, alpha=0.9, pad=2))
 
-    draw_path(primary, "#f8fafc", "--", 30)
-    draw_path(alternate, "#c4b5fd", ":", -46, skip_first_label=True)
+    draw_path(primary, "#f8fafc", "--", 62)
+    draw_path(alternate, "#c4b5fd", ":", -82, skip_first_label=True)
     ax.text(n + 14, y_max - label_gap * 1.4, "Safed = primary path",
             color="#f8fafc", fontsize=8.5, ha="center", fontweight="bold")
     ax.text(n + 14, y_max - label_gap * 2.2, "Jamni = alternate path",
